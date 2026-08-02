@@ -1,0 +1,235 @@
+#!/usr/bin/env python3
+"""Build a complete ITGMania song folder from a YouTube URL or a local file.
+
+    stepgen.py --url https://youtu.be/ID --title "Song" --artist "Someone" \
+               --pack "My Pack"
+
+Produces song.ogg, song.ssc with five difficulties, banner/background/jacket
+artwork, and a trimmed background video. Timing is measured, not guessed --
+see timing.py and the calibration notes in calib.py.
+"""
+import argparse, glob, os, re, subprocess, sys, tempfile
+import numpy as np
+
+from analyze import decode, onset_envelope, SR
+from drift import pick_onsets
+import timing, chart, holds, assets
+
+SONGS_ROOT = "/home/inggo/itgmania/Songs"
+CACHE = os.path.expanduser("~/.itgmania/Cache/Songs")
+
+SSC_HEADER = """#VERSION:0.83;
+#TITLE:{title};
+#SUBTITLE:;
+#ARTIST:{artist};
+#TITLETRANSLIT:{titletranslit};
+#SUBTITLETRANSLIT:;
+#ARTISTTRANSLIT:{artisttranslit};
+#GENRE:;
+#ORIGIN:;
+#CREDIT:{credit};
+#BANNER:{banner};
+#BACKGROUND:{background};
+#PREVIEWVID:;
+#JACKET:{jacket};
+#CDIMAGE:;
+#DISCIMAGE:;
+#LYRICSPATH:;
+#CDTITLE:;
+#MUSIC:{music};
+#OFFSET:{offset:.4f};
+#SAMPLESTART:{samplestart:.3f};
+#SAMPLELENGTH:{samplelength:.3f};
+#SELECTABLE:YES;
+#BPMS:0.000={bpm:.4f};
+#STOPS:;
+#DELAYS:;
+#WARPS:;
+#TIMESIGNATURES:0.000=4=4;
+#TICKCOUNTS:0.000=4;
+#COMBOS:0.000=1;
+#SPEEDS:0.000=1.000=0.000=0;
+#SCROLLS:0.000=1.000;
+#FAKES:;
+#LABELS:0.000=Song Start;
+#BGCHANGES:{bgchanges};
+"""
+
+CHART_BLOCK = """
+//--------------- dance-single - {name} ----------------
+#NOTEDATA:;
+#CHARTNAME:{name};
+#STEPSTYPE:dance-single;
+#DESCRIPTION:{name};
+#CHARTSTYLE:;
+#DIFFICULTY:{name};
+#METER:{meter};
+#RADARVALUES:0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0;
+#CREDIT:{credit};
+#NOTES:
+{notes}
+;
+"""
+
+SAFE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+
+
+def safe_name(s):
+    """Folder name that survives both ext4 and the Windows-shaped assumptions
+    baked into a lot of StepMania tooling."""
+    return SAFE.sub("_", s).strip().rstrip(".")
+
+
+def download(url, workdir):
+    """Fetch merged video + thumbnail. Returns (media_path, thumbnail_path)."""
+    subprocess.run([
+        "yt-dlp", "-o", os.path.join(workdir, "%(id)s.%(ext)s"),
+        "--write-thumbnail", "--convert-thumbnails", "png",
+        "-f", "bv*+ba/b", "--merge-output-format", "mp4",
+        "--no-playlist", url], check=True)
+    media = [f for f in glob.glob(os.path.join(workdir, "*"))
+             if f.endswith((".mp4", ".mkv", ".webm"))]
+    thumbs = glob.glob(os.path.join(workdir, "*.png"))
+    if not media:
+        raise SystemExit("download produced no video/audio file")
+    return media[0], (thumbs[0] if thumbs else None)
+
+
+def music_bounds(y, floor_db=40.0, win=0.25):
+    """First and last window within floor_db of the loudest part."""
+    w = int(SR * win)
+    n = len(y) // w
+    rms = np.array([np.sqrt((y[i * w:(i + 1) * w] ** 2).mean()) for i in range(n)])
+    db = 20 * np.log10(rms + 1e-12)
+    live = np.where(db > db.max() - floor_db)[0]
+    return live[0] * win, (live[-1] + 1) * win
+
+
+def clear_cache(pack, song):
+    """ITGMania caches parsed song data and does not notice a rewritten .ssc,
+    so a rebuild silently appears to do nothing without this."""
+    entry = os.path.join(CACHE, f"Songs_{pack}_{song}")
+    if os.path.exists(entry):
+        os.remove(entry)
+        return True
+    return False
+
+
+def build(audio_src, outdir, title, artist, *, bpm_hint=None, video_src=None,
+          art_src=None, titletranslit="", artisttranslit="", credit="stepgen",
+          lead_in=1.2, tail=2.0, quiet=False):
+    os.makedirs(outdir, exist_ok=True)
+    log = (lambda *a: None) if quiet else print
+
+    log("  timing...")
+    r = timing.resolve(audio_src, bpm_hint)
+    bpm, beat0, period = r["bpm"], r["beat0"], 60.0 / r["bpm"]
+
+    y = decode(audio_src)
+    m_start, m_end = music_bounds(y)
+
+    # Trim a whole number of beats off the head so beat 0 survives untouched.
+    nbeats = max(0, int(round((m_start - lead_in) / period)))
+    head = nbeats * period
+    end = min(len(y) / SR, m_end + tail)
+    dur = end - head
+
+    log("  audio...")
+    music = "song.ogg"
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", audio_src,
+                    "-ss", f"{head:.6f}", "-t", f"{dur:.6f}",
+                    "-c:a", "libvorbis", "-q:a", "6", "-ar", "44100",
+                    os.path.join(outdir, music)], check=True)
+
+    art = assets.artwork(art_src, outdir) if art_src else {}
+    if art:
+        log(f"  artwork: {', '.join(sorted(art.values()))}")
+
+    bgchanges = ""
+    if video_src:
+        log("  video...")
+        vid = assets.video(video_src, outdir, head, dur)
+        bgchanges = f"0.000={vid}=1.000=0=0=1====="
+
+    log("  charts...")
+    yt = decode(os.path.join(outdir, music))
+    env = onset_envelope(yt)
+    onsets, _ = pick_onsets(env)
+    sustains = holds.find(yt, onsets, env, bpm, beat0)
+    grid, charts = chart.generate(yt, bpm, beat0, dur, sustains=sustains)
+
+    samplestart = beat0 + int(grid["measures"] * 0.35) * 4 * period
+    ssc = SSC_HEADER.format(
+        title=title, artist=artist, titletranslit=titletranslit,
+        artisttranslit=artisttranslit, credit=credit, music=music,
+        banner=art.get("banner", ""), background=art.get("bg", ""),
+        jacket=art.get("jacket", ""), offset=r["offset"],
+        samplestart=samplestart, samplelength=30.0, bpm=bpm,
+        bgchanges=bgchanges)
+    for tier, notes, _ in charts:
+        ssc += CHART_BLOCK.format(name=tier.name, meter=tier.meter,
+                                  credit=credit, notes=notes)
+    with open(os.path.join(outdir, "song.ssc"), "w", encoding="utf-8") as f:
+        f.write(ssc)
+
+    pack = os.path.basename(os.path.dirname(outdir))
+    cleared = clear_cache(pack, os.path.basename(outdir))
+
+    log(f"    trimmed {head:.2f}s head ({nbeats} beats) + "
+        f"{len(y)/SR - end:.2f}s tail -> {dur:.1f}s")
+    log(f"    {bpm:.4f} BPM  #OFFSET:{r['offset']:.4f}  "
+        f"{grid['measures']} measures  ({len(sustains)} sustains found)")
+    log(f"    cache entry {'cleared' if cleared else 'not present'}")
+    for tier, _, s in charts:
+        log(f"      {tier.name:<10} meter {tier.meter:>2}  "
+            f"{s['notes']:>5} notes  {s['jumps']:>4} jumps  "
+            f"{s['holds']:>3} holds  {s['nps']:.2f} nps "
+            f"(peak {s['peak_nps']:.1f})")
+    return charts
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    src = ap.add_mutually_exclusive_group(required=True)
+    src.add_argument("--url", help="YouTube URL; downloads audio, video and art")
+    src.add_argument("--audio", help="local audio or video file")
+    ap.add_argument("--video", help="background video (with --audio)")
+    ap.add_argument("--art", help="artwork source image (with --audio)")
+    ap.add_argument("--title", required=True)
+    ap.add_argument("--artist", required=True)
+    ap.add_argument("--pack", required=True)
+    ap.add_argument("--titletranslit", default="")
+    ap.add_argument("--artisttranslit", default="")
+    ap.add_argument("--bpm-hint", type=float, default=None,
+                    help="rough BPM; helps the tempo search pick the right octave")
+    ap.add_argument("--songs-root", default=SONGS_ROOT)
+    ap.add_argument("--no-video", action="store_true")
+    args = ap.parse_args()
+
+    outdir = os.path.join(args.songs_root, safe_name(args.pack),
+                          safe_name(args.title))
+    print(f"{args.title} -> {outdir}")
+
+    tmp = None
+    audio, video, art = args.audio, args.video, args.art
+    try:
+        if args.url:
+            tmp = tempfile.mkdtemp(prefix="stepgen-")
+            print("  downloading...")
+            audio, art = download(args.url, tmp)
+            video = audio
+        if args.no_video:
+            video = None
+        build(audio, outdir, args.title, args.artist, bpm_hint=args.bpm_hint,
+              video_src=video, art_src=art,
+              titletranslit=args.titletranslit,
+              artisttranslit=args.artisttranslit)
+    finally:
+        if tmp:
+            subprocess.run(["rm", "-rf", tmp], check=False)
+    print("  done. Restart ITGMania to pick it up.")
+
+
+if __name__ == "__main__":
+    main()
