@@ -102,7 +102,12 @@ def download(url, workdir, want_video=True):
            "--write-thumbnail", "--convert-thumbnails", "png",
            "--no-playlist"]
     if want_video:
-        cmd += ["-f", "bv*+ba/b", "--merge-output-format", "mp4"]
+        # Cap the download at 1080p. Plain "bv*" grabs the best available,
+        # which is 4K60 on a lot of music videos -- a slow download followed
+        # by a very slow downscale, for a background nobody watches at that
+        # resolution.
+        cmd += ["-f", "bv*[height<=1080]+ba/bv*+ba/b",
+                "--merge-output-format", "mp4"]
     else:
         cmd += ["-f", "ba/b"]
     subprocess.run(cmd + [url], check=True)
@@ -167,7 +172,10 @@ def build(audio_src, outdir, title, artist, *, bpm_hint=None, video_src=None,
 
     log("  audio...")
     music = "song.ogg"
-    cmd = ["ffmpeg", "-v", "error", "-y", "-i", audio_src,
+    # -vn is essential, not tidiness: when the source is a video file, ffmpeg
+    # will happily map its video stream into the Ogg container and re-encode
+    # it to Theora, which takes many minutes and bloats the file.
+    cmd = ["ffmpeg", "-v", "error", "-y", "-i", audio_src, "-vn",
            "-ss", f"{head:.6f}", "-t", f"{dur:.6f}"]
     if fade_at is not None:
         cmd += ["-af", f"afade=t=out:st={fade_at:.4f}:d={CUT_FADE:.4f}"]

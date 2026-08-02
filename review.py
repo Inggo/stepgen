@@ -139,6 +139,21 @@ def audit(bpm, offset, diff, meter, measures):
     panel_use = 100.0 * use / max(1, use.sum())
     balance = panel_use.min() / max(1e-9, panel_use.max())
 
+    # How surprising this chart's arrow sequence is to a model trained on
+    # hand-made charts. Lower means more idiomatic. Panel balance can look
+    # perfect while the sequence is still nothing a human would write, so
+    # this measures the thing balance cannot see.
+    idiom = None
+    try:
+        import corpus
+        ng = corpus.get_ngram_model()
+        seq = [p[0] for _, p in events if len(p) == 1]
+        if len(seq) > 20:
+            idiom = float(np.mean([-ng(seq[max(0, i - 3):i])[seq[i]]
+                                   for i in range(1, len(seq))]))
+    except Exception:
+        pass
+
     quant = {}
     for lines in measures:
         n = len(lines)
@@ -153,7 +168,7 @@ def audit(bpm, offset, diff, meter, measures):
         "jack_pct": 100.0 * jacks / max(1, len(singles)),
         "dbl_pct": 100.0 * best_d / max(1, len(singles)),
         "cross_pct": 100.0 * best_x / max(1, len(singles)),
-        "panels": panel_use, "balance": balance,
+        "panels": panel_use, "balance": balance, "idiom": idiom,
         "quant": quant, "problems": problems,
     }
 
@@ -164,7 +179,7 @@ def main(path):
     print(f"    {bpm} BPM, #OFFSET:{offset}")
     print(f"    {'chart':<10} {'mtr':>3} {'notes':>6} {'jump':>5} {'hold':>5} "
           f"{'nps':>5} {'peak':>5} {'jack%':>6} {'dbl%':>6} "
-          f"{'cross%':>7} {'L/D/U/R %':>22} {'bal':>5}")
+          f"{'cross%':>7} {'L/D/U/R %':>22} {'bal':>5} {'idiom':>6}")
     allprobs = []
     for diff, meter, measures in charts:
         a = audit(bpm, offset, diff, meter, measures)
@@ -174,11 +189,12 @@ def main(path):
             continue
         pu = "/".join(f"{v:4.1f}" for v in a["panels"])
         flag = "  <-- unbalanced" if a["balance"] < 0.45 else ""
+        idiom = f"{a['idiom']:6.3f}" if a["idiom"] is not None else "     -"
         print(f"    {diff:<10} {meter:>3} {a['notes']:>6} {a['jumps']:>5} "
               f"{a['holds']:>5} "
               f"{a['nps']:>5.2f} {a['peak_nps']:>5.2f} {a['jack_pct']:>5.1f}% "
               f"{a['dbl_pct']:>5.1f}% {a['cross_pct']:>6.1f}% {pu:>22} "
-              f"{a['balance']:>5.2f}{flag}")
+              f"{a['balance']:>5.2f} {idiom}{flag}")
     if allprobs:
         print(f"\n    {len(allprobs)} structural problems:")
         for p in allprobs[:10]:

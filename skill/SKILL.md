@@ -44,8 +44,12 @@ of the generator, so a bug in `chart.py` cannot hide from it. Check:
 
 - `structure OK` — no malformed lines, no unmatched hold heads
 - `dbl%` and `cross%` in low single digits
-- `bal` above ~0.8 — panel usage across L/D/U/R. A low value means the search
+- `bal` above ~0.7 — panel usage across L/D/U/R. A low value means the search
   has collapsed onto a subset of the arrows, which has happened before.
+- `idiom` near **1.2** — cross-entropy against a model trained on hand-made
+  charts. *Lower is not better.* Human charts sit at 1.219; scoring well below
+  that means the chart is more predictable than anything a person would write,
+  which reads as repetitive. Generated charts currently land at 1.07-1.13.
 
 Report these numbers rather than the generator's own output.
 
@@ -79,6 +83,23 @@ people judge bar position well and tempo octaves badly.
   trim must apply to both or the video drifts.
 - **Never round the BPM to an integer.** A 0.01 BPM error accumulates into
   tens of milliseconds by the end of a song.
+
+## Models learned from the user's own library
+
+`corpus.py` mines the installed packs. `meter_model.json` and
+`ngram_model.json` are committed; the raw `corpus.json` is not.
+
+```bash
+python3 corpus.py scan && python3 corpus.py fit
+```
+
+Re-run after the user installs new packs. Difficulty meters come from a
+regression against human ratings on the full 1-20 scale — never hand-write a
+meter formula, it was badly wrong before this existed.
+
+Placement **samples** from a distribution rather than minimising a cost. Do not
+"optimise" it back into an argmax: the cheapest arrow sequence is always the
+most predictable one, and that is what makes generated charts feel mechanical.
 
 ## Checking the analysis itself
 

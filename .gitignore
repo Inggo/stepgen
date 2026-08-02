@@ -3,3 +3,7 @@ __pycache__/
 
 # Sync-check clips produced by click.py
 click_*.wav
+
+# Raw corpus dump; regenerate with `python3 corpus.py scan`. The distilled
+# models it produces (meter_model.json, ngram_model.json) are committed.
+corpus.json

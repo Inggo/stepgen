@@ -12,10 +12,30 @@ rand.nextInt(4), which is why its output double-steps constantly.
 import numpy as np
 from analyze import onset_envelope, FPS, FRAME_OFFSET, SR
 from bands import band_envelopes
+import corpus
 
 # Below this (relative to the song's loudest point) there is nothing to step
 # on -- lead-in silence, fades, the gap after the last chord.
 SILENCE_DB = -38.0
+
+# Placement samples from a distribution rather than minimising a cost.
+#
+# Cost minimisation cannot produce natural charts, however good the cost
+# function is: the cheapest sequence is always the most predictable one.
+# Measured against a model trained on hand-made charts, minimising scored
+# 0.78-0.90 nats/note where real charts sit at 1.22 -- the output was more
+# regular than anything a person writes. Adding a "prefer likely arrows"
+# term to a minimiser makes that worse, not better.
+#
+# So: physical cost and the learned prior become logits, and the next panel
+# is drawn from them. Bad options get vanishingly small probability, which
+# keeps charts playable, while the spread among reasonable options restores
+# human-like variety.
+# Tuned against the corpus. The physical weight is per-tier (see TIERS): the
+# harder the chart, the more it lets the learned prior lead. Raising it makes
+# charts safer and more repetitive; lowering it does the reverse.
+NGRAM_WEIGHT = 1.0
+VARIETY_WEIGHT = 0.45
 
 ROWS_PER_MEASURE = 48          # 12 per beat: supports both 16ths and 12ths
 VALID_ROWS = (4, 8, 12, 16, 24, 32, 48)
@@ -27,7 +47,7 @@ LEFT, RIGHT = 0, 1
 
 class Difficulty:
     def __init__(self, name, meter, step_rows, nps, jumps, jump_gap, crossovers,
-                 holds=0.0, hold_rate=0.03):
+                 holds=0.0, hold_rate=0.03, physical=0.25):
         self.name = name          # StepMania difficulty slot
         self.meter = meter        # displayed block rating
         self.step_rows = step_rows  # grid divisor: 12=4ths, 6=8ths, 3=16ths
@@ -39,16 +59,20 @@ class Difficulty:
         # 0 disables holds for the tier.
         self.holds = holds
         self.hold_rate = hold_rate   # holds as a fraction of notes
+        # How strongly physical cost outweighs the learned prior when
+        # sampling. Easy charts should be predictable, so they lean on the
+        # physical model; harder charts can afford the variety.
+        self.physical = physical
 
 
 TIERS = [
-    Difficulty("Beginner",  1, 12, 1.2, 0.000, 0.0, np.inf, 0.0, 0.000),
+    Difficulty("Beginner",  1, 12, 1.2, 0.000, 0.0, np.inf, 0.0, 0.000, 1.10),
     # Easy needs 8ths: at slower tempos a 4ths-only chart hits the same
     # density ceiling as Beginner and the two become indistinguishable.
-    Difficulty("Easy",      3,  6, 2.0, 0.000, 0.0, np.inf, 2.0, 0.020),
-    Difficulty("Medium",    5,  6, 3.4, 0.015, 2.4, np.inf, 3.0, 0.030),
-    Difficulty("Hard",      8,  6, 5.2, 0.035, 1.6, 14.0,   4.0, 0.040),
-    Difficulty("Challenge", 11, 3, 8.0, 0.060, 1.0,  7.0,   6.0, 0.050),
+    Difficulty("Easy",      3,  6, 2.0, 0.000, 0.0, np.inf, 2.0, 0.020, 0.80),
+    Difficulty("Medium",    5,  6, 3.4, 0.015, 2.4, np.inf, 3.0, 0.030, 0.50),
+    Difficulty("Hard",      8,  6, 5.2, 0.035, 1.6, 14.0,   4.0, 0.040, 0.30),
+    Difficulty("Challenge", 11, 3, 8.0, 0.060, 1.0,  7.0,   6.0, 0.050, 0.25),
 ]
 
 
@@ -195,10 +219,53 @@ def assign_holds(rows, times, sustains, tier, period, jump_rows):
     return out
 
 
+def step_cost(foot, p, lf, rf, last, recent, pin, gap, tier):
+    """Physical awkwardness of stepping on panel `p` with `foot`.
+
+    Returns None when the move is outright disallowed for this difficulty.
+    """
+    here = lf if foot == LEFT else rf
+    other = rf if foot == LEFT else lf
+    c = 0.0
+    # Same foot twice is a double-step. Time to reset makes it survivable,
+    # never free. While a foot is pinned by a hold the other has no choice,
+    # so charging for it would be charging for something forced.
+    if last == foot and pin is None:
+        c += 12.0 if gap < 0.25 else \
+             8.0 if gap < 0.50 else \
+             4.0 if gap < 1.00 else 1.5
+    if p == here:                       # foot is already standing there
+        c += 2.5 if gap >= 0.25 else 5.0
+    if recent and recent[-1] == p:
+        c += 1.5 if gap >= 0.25 else 4.0
+    if p == other and pin is None:
+        c += 2.0
+    nlf = p if foot == LEFT else lf
+    nrf = p if foot == RIGHT else rf
+    if is_crossover(nlf, nrf):
+        if not np.isfinite(tier.crossovers):
+            return None
+        c += tier.crossovers
+    c += dist(here, p) * (0.5 if gap >= 0.2 else 1.8)
+    c += VARIETY_WEIGHT * recent.count(p)
+    return c
+
+
+def _sample(rng, logits):
+    z = np.asarray(logits, dtype=float)
+    z -= z.max()
+    w = np.exp(z)
+    return int(rng.choice(len(w), p=w / w.sum()))
+
+
 def place(rows, times, grid, tier, sustains=(), beam=24, seed=0):
-    """Beam search over foot positions. Returns per-row panels and hold lengths."""
+    """Sample foot positions note by note. Returns panels and hold lengths."""
     rng = np.random.default_rng(seed)
     low, mid = grid["low"], grid["mid"]
+    try:
+        ngram = corpus.get_ngram_model()
+    except (OSError, ValueError):
+        ngram = None          # no corpus scanned; fall back to physics only
 
     # Jumps go on the strongest kick+snare coincidences, but only on beats
     # and never bunched up -- clustered jumps are what makes a chart feel
@@ -227,79 +294,64 @@ def place(rows, times, grid, tier, sustains=(), beam=24, seed=0):
     # right foot parks on R". That costs zero movement and never repeats a
     # panel between *consecutive* notes, so without a variety term it is the
     # global optimum -- and it is a chart with no up or down arrows in it.
-    # state: (lf, rf, last_foot, recent, pinned_foot, pinned_until_row)
-    states = {(0, 3, None, (), None, -1): (0.0, ())}
+    lf, rf, last, recent, pin, until = 0, 3, None, (), None, -1
+    path = []
 
     for i, r in enumerate(rows):
         gap = times[r] - times[rows[i - 1]] if i else 1.0
         hold_len = hold_at.get(r)
-        nxt = {}
+        # Release *after* the end row, not on it. to_events writes the hold's
+        # release character at row `until`; releasing on that row lets a note
+        # land there and overwrite it, leaving the hold permanently open.
+        if pin is not None and r > until:
+            pin, until = None, -1
 
-        for (lf, rf, last, recent, pin, until), (cost, path) in states.items():
-            if pin is not None and r >= until:
-                pin, until = None, -1
+        if r in jump_rows and pin is None:
+            pairs = [(a, b) for a in range(4) for b in range(a + 1, 4)
+                     if not is_crossover(a, b)]
+            logits = [-tier.physical * (dist(lf, a) + dist(rf, b))
+                      for a, b in pairs]
+            a, b = pairs[_sample(rng, logits)]
+            lf, rf, last = a, b, None
+            recent = (recent + (a, b))[-4:]
+            path.append(((a, b), None))
+            continue
 
-            if r in jump_rows and pin is None:
-                for a in range(4):
-                    for b in range(a + 1, 4):
-                        if is_crossover(a, b):
-                            continue
-                        c = cost + 0.5 * (dist(lf, a) + dist(rf, b))
-                        key = (a, b, None, (recent + (a, b))[-4:], None, -1)
-                        if key not in nxt or c < nxt[key][0]:
-                            nxt[key] = (c, path + (((a, b), None),))
+        cands, logits = [], []
+        for foot in (LEFT, RIGHT):
+            # A pinned foot cannot step, and cannot start another hold.
+            if pin == foot or (hold_len and pin is not None):
                 continue
-
-            for foot in (LEFT, RIGHT):
-                # A pinned foot cannot step, and cannot start another hold.
-                if pin == foot:
+            other = rf if foot == LEFT else lf
+            for p in range(4):
+                if pin is not None and p == other:
+                    continue              # that panel is being held down
+                c = step_cost(foot, p, lf, rf, last, recent, pin, gap, tier)
+                if c is None:
                     continue
-                if hold_len and pin is not None:
-                    continue
-                here = lf if foot == LEFT else rf
-                other = rf if foot == LEFT else lf
-                for p in range(4):
-                    if pin is not None and p == other:
-                        continue          # that panel is being held down
-                    c = cost
-                    # Same foot twice is a double-step. Time to reset makes it
-                    # survivable, never free -- a chart that alternates cleanly
-                    # is always constructible when columns are ours to choose.
-                    # While a foot is pinned the other has no choice, so the
-                    # penalty would be charging for something forced.
-                    if last == foot and pin is None:
-                        c += 12.0 if gap < 0.25 else \
-                             8.0 if gap < 0.50 else \
-                             4.0 if gap < 1.00 else 1.5
-                    # This foot is already standing here.
-                    if p == here:
-                        c += 2.5 if gap >= 0.25 else 5.0
-                    if recent and recent[-1] == p:
-                        c += 1.5 if gap >= 0.25 else 4.0
-                    if p == other and pin is None:
-                        c += 2.0
-                    nlf = p if foot == LEFT else lf
-                    nrf = p if foot == RIGHT else rf
-                    if is_crossover(nlf, nrf):
-                        if not np.isfinite(tier.crossovers):
-                            continue
-                        c += tier.crossovers
-                    # Movement is mild: it is what creates variety, so it must
-                    # not outweigh the terms pushing the feet around the pad.
-                    c += dist(here, p) * (0.5 if gap >= 0.2 else 1.8)
-                    # Spread the load across all four panels.
-                    c += 0.9 * recent.count(p)
-                    npin, nuntil = (foot, r + hold_len) if hold_len else (pin, until)
-                    key = (nlf, nrf, foot, (recent + (p,))[-4:], npin, nuntil)
-                    if key not in nxt or c < nxt[key][0]:
-                        nxt[key] = (c, path + (((p,), hold_len),))
+                lp = ngram(recent)[p] if (ngram is not None and recent) else 0.0
+                cands.append((foot, p))
+                logits.append(NGRAM_WEIGHT * lp - tier.physical * c)
 
-        if nxt:
-            states = dict(sorted(nxt.items(), key=lambda kv: kv[1][0])[:beam])
+        if not cands:
+            # Only reachable if a hold pins one foot and this row wanted to
+            # open another. Drop the note rather than inventing a panel --
+            # a fabricated one lands inside the open hold.
+            path.append(((), None))
+            continue
 
-    if not states:
-        return []
-    return min(states.values(), key=lambda v: v[0])[1]
+        foot, p = cands[_sample(rng, logits)]
+        if foot == LEFT:
+            lf = p
+        else:
+            rf = p
+        last = foot
+        recent = (recent + (p,))[-4:]
+        if hold_len:
+            pin, until = foot, r + hold_len
+        path.append(((p,), hold_len))
+
+    return path
 
 
 def to_events(rows, path, measures):
@@ -308,6 +360,9 @@ def to_events(rows, path, measures):
     events = {}
     for r, (panels, hold_len) in zip(rows, path):
         for c in panels:
+            # Never clobber a hold release with a fresh step.
+            if events.get(r, {}).get(c) == "3":
+                continue
             events.setdefault(r, {})[c] = "1"
         if hold_len:
             c = panels[0]
@@ -342,13 +397,19 @@ def to_measures(events, measures):
     return "\n,\n".join(out)
 
 
-def estimate_meter(avg_nps, peak_nps):
-    """Rough block rating from density. An estimate, not a substitute for
-    playing it -- calibrated against the tier targets, within a point or two."""
-    return int(np.clip(round(0.8 * peak_nps + 0.6 * avg_nps - 1.0), 1, 13))
+def measure_chart(notes, bpm, beat0):
+    """Feature-extract a rendered chart exactly as corpus.py does.
+
+    Reading the chart back rather than reusing the numbers from generation
+    guarantees the features fed to the meter model are computed the same way
+    as the ones it was trained on. Definitions drifting apart here would
+    silently poison the rating.
+    """
+    events = corpus.chart_events(notes, lambda b: beat0 + b * 60.0 / bpm)
+    return corpus.features(events, 0)
 
 
-def generate(y, bpm, beat0, duration, sustains=(), seed=0):
+def generate(y, bpm, beat0, duration, sustains=(), seed=0):  # noqa: C901
     """Build every difficulty for one song."""
     grid = build_grid(y, bpm, beat0, duration)
     act = activity(grid)
@@ -360,19 +421,16 @@ def generate(y, bpm, beat0, duration, sustains=(), seed=0):
         assert len(path) == len(rows), f"{tier.name}: {len(path)} != {len(rows)}"
         events = to_events(rows, path, grid["measures"])
         notes = to_measures(events, grid["measures"])
-        span = duration - beat0
-
-        times = np.array([grid["times"][r] for r in rows])
         counts = np.array([len(p) for p, _ in path])
-        peak = max((counts[(times >= t) & (times < t + 4.0)].sum() / 4.0
-                    for t in times), default=0.0)
-        avg = counts.sum() / span
-        tier.meter = estimate_meter(avg, peak)
+
+        feats = measure_chart(notes, bpm, beat0)
+        tier.meter = corpus.predict_meter(feats) if feats else 1
 
         stats = {"notes": int(counts.sum()),
                  "jumps": int((counts > 1).sum()),
                  "holds": sum(1 for _, h in path if h),
-                 "nps": avg, "peak_nps": peak}
+                 "nps": feats["nps"] if feats else 0.0,
+                 "peak_nps": feats["peak_nps"] if feats else 0.0}
         charts.append((tier, notes, stats))
 
     # Density alone can rate two adjacent tiers the same -- at slow tempos an

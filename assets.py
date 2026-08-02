@@ -50,19 +50,24 @@ def artwork(thumbnail, outdir):
     return made
 
 
-def video(src, outdir, head, dur, height=720, fps=30, crf=25, name="bg.mp4"):
+def video(src, outdir, head, dur, height=720, fps=30, crf=28, name="bg.mp4"):
     """Trim and re-encode the music video to match the trimmed audio.
 
-    Re-encoding rather than copying: source MVs are often 1080p60, which is
-    more than a background needs and can stutter during gameplay.
+    Re-encoding rather than copying: source MVs run up to 4K60, which is far
+    more than a background needs and stutters during gameplay.
+
+    Settings are deliberately cheap. This plays behind a wall of scrolling
+    arrows, so `medium`/crf 25 spends minutes of CPU and tens of megabytes on
+    detail nobody will ever look at. The single quotes around min() are load
+    bearing -- they stop ffmpeg reading the comma as a filter separator.
     """
     dest = os.path.join(outdir, name)
     subprocess.run([
         "ffmpeg", "-v", "error", "-y", "-i", src,
         "-ss", f"{head:.6f}", "-t", f"{dur:.6f}",
         "-an",
-        "-vf", f"scale=-2:'min({height},ih)':flags=lanczos,fps={fps}",
-        "-c:v", "libx264", "-preset", "medium", "-crf", str(crf),
+        "-vf", f"scale=-2:'min({height},ih)':flags=bicubic,fps={fps}",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", str(crf),
         "-pix_fmt", "yuv420p", "-movflags", "+faststart",
         dest], check=True)
     return name
