@@ -10,8 +10,12 @@ The placement model is the part AutoStepper lacks -- it chooses columns with
 rand.nextInt(4), which is why its output double-steps constantly.
 """
 import numpy as np
-from analyze import onset_envelope, FPS, FRAME_OFFSET
+from analyze import onset_envelope, FPS, FRAME_OFFSET, SR
 from bands import band_envelopes
+
+# Below this (relative to the song's loudest point) there is nothing to step
+# on -- lead-in silence, fades, the gap after the last chord.
+SILENCE_DB = -38.0
 
 ROWS_PER_MEASURE = 48          # 12 per beat: supports both 16ths and 12ths
 VALID_ROWS = (4, 8, 12, 16, 24, 32, 48)
@@ -56,6 +60,22 @@ def env_at(env, times):
     return env[i0] * (1 - frac) + env[i0 + 1] * frac
 
 
+def loudness_db(y, times, win=0.125):
+    """Per-row loudness relative to the song's peak.
+
+    Onset salience cannot stand in for this: it is near zero during a held
+    chord as well as during silence, so it says nothing about whether there
+    is music playing at a given moment.
+    """
+    w = int(SR * win)
+    n = max(1, len(y) // w)
+    rms = np.array([np.sqrt((y[i * w:(i + 1) * w] ** 2).mean()) for i in range(n)])
+    db = 20 * np.log10(rms + 1e-12)
+    db -= db.max()
+    idx = np.clip((np.asarray(times) / win).astype(np.int64), 0, n - 1)
+    return db[idx]
+
+
 def build_grid(y, bpm, beat0, duration):
     """Score every 48th-note slot by onset energy, per band."""
     total = onset_envelope(y)
@@ -71,6 +91,7 @@ def build_grid(y, bpm, beat0, duration):
         "salience": env_at(total, times),
         "low": env_at(bands["low (kick)"], times),
         "mid": env_at(bands["mid (snare)"], times),
+        "loudness": loudness_db(y, times),
         "period": period,
     }
 
@@ -100,14 +121,12 @@ def select(grid, tier, act):
     # sections still get a sparse pulse rather than nothing.
     budget = (0.45 + 0.55 * act) * tier.nps * measure_seconds
 
-    # Anything this quiet is lead-in or a gap; charting it puts arrows over
-    # silence.
-    silent = np.percentile(sal, 97) * 0.02
+    loud = grid["loudness"]
 
     chosen = []
     for m in range(measures):
         base = m * ROWS_PER_MEASURE
-        if sal[base:base + ROWS_PER_MEASURE].max() < silent:
+        if loud[base:base + ROWS_PER_MEASURE].max() < SILENCE_DB:
             continue
         rows = [r for r in range(0, ROWS_PER_MEASURE, tier.step_rows)]
         scored = sorted(rows, key=lambda r: -sal[base + r])
@@ -118,7 +137,12 @@ def select(grid, tier, act):
         for r in scored[:]:
             if len(keep) >= n:
                 break
-            # Downbeats read better; give them a nudge past the threshold.
+            # Gate per row, not per measure. The first and last measures of a
+            # song straddle the boundary between silence and music, so a
+            # measure-level test happily drops notes into the lead-in or the
+            # fade-out. Downbeats are worth keeping, but not in silence.
+            if loud[base + r] < SILENCE_DB:
+                continue
             if sal[base + r] <= 0.0 and r != 0:
                 continue
             keep.append(r)

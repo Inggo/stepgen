@@ -73,6 +73,18 @@ CHART_BLOCK = """
 
 SAFE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 
+# Seconds of fade after a --cut, so the song tapers instead of stopping dead.
+CUT_FADE = 2.0
+
+
+def parse_time(s):
+    """'2:22' -> 142.0, '142' -> 142.0, '1:02:03' -> 3723.0"""
+    parts = str(s).split(":")
+    try:
+        return sum(float(p) * 60 ** i for i, p in enumerate(reversed(parts)))
+    except ValueError:
+        raise SystemExit(f"could not read a time from {s!r} (try 2:22 or 142)")
+
 
 def safe_name(s):
     """Folder name that survives both ext4 and the Windows-shaped assumptions
@@ -80,18 +92,26 @@ def safe_name(s):
     return SAFE.sub("_", s).strip().rstrip(".")
 
 
-def download(url, workdir):
-    """Fetch merged video + thumbnail. Returns (media_path, thumbnail_path)."""
-    subprocess.run([
-        "yt-dlp", "-o", os.path.join(workdir, "%(id)s.%(ext)s"),
-        "--write-thumbnail", "--convert-thumbnails", "png",
-        "-f", "bv*+ba/b", "--merge-output-format", "mp4",
-        "--no-playlist", url], check=True)
+def download(url, workdir, want_video=True):
+    """Fetch media + thumbnail. Returns (media_path, thumbnail_path).
+
+    With want_video off this pulls audio only, which is a much smaller
+    download -- a music video is typically 50-100x the size of its audio.
+    """
+    cmd = ["yt-dlp", "-o", os.path.join(workdir, "%(id)s.%(ext)s"),
+           "--write-thumbnail", "--convert-thumbnails", "png",
+           "--no-playlist"]
+    if want_video:
+        cmd += ["-f", "bv*+ba/b", "--merge-output-format", "mp4"]
+    else:
+        cmd += ["-f", "ba/b"]
+    subprocess.run(cmd + [url], check=True)
+
     media = [f for f in glob.glob(os.path.join(workdir, "*"))
-             if f.endswith((".mp4", ".mkv", ".webm"))]
+             if not f.endswith(".png")]
     thumbs = glob.glob(os.path.join(workdir, "*.png"))
     if not media:
-        raise SystemExit("download produced no video/audio file")
+        raise SystemExit("download produced no media file")
     return media[0], (thumbs[0] if thumbs else None)
 
 
@@ -117,7 +137,7 @@ def clear_cache(pack, song):
 
 def build(audio_src, outdir, title, artist, *, bpm_hint=None, video_src=None,
           art_src=None, titletranslit="", artisttranslit="", credit="stepgen",
-          lead_in=1.2, tail=2.0, quiet=False):
+          lead_in=1.2, tail=2.0, cut=None, quiet=False):
     os.makedirs(outdir, exist_ok=True)
     log = (lambda *a: None) if quiet else print
 
@@ -132,14 +152,28 @@ def build(audio_src, outdir, title, artist, *, bpm_hint=None, video_src=None,
     nbeats = max(0, int(round((m_start - lead_in) / period)))
     head = nbeats * period
     end = min(len(y) / SR, m_end + tail)
-    dur = end - head
+
+    # --cut is given on the source timeline, which is what the user sees on
+    # YouTube. Land it on a measure boundary so the chart does not stop
+    # mid-phrase, then let the audio run on a little further to fade under.
+    dur = chart_dur = end - head
+    fade_at = None
+    if cut is not None:
+        dur = chart_dur = max(period * 4, min(dur, cut - head))
+        nmeas = max(1, int((chart_dur - beat0) / period // 4))
+        chart_dur = beat0 + nmeas * 4 * period
+        fade_at = chart_dur
+        dur = min(len(y) / SR - head, chart_dur + CUT_FADE)
 
     log("  audio...")
     music = "song.ogg"
-    subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", audio_src,
-                    "-ss", f"{head:.6f}", "-t", f"{dur:.6f}",
-                    "-c:a", "libvorbis", "-q:a", "6", "-ar", "44100",
-                    os.path.join(outdir, music)], check=True)
+    cmd = ["ffmpeg", "-v", "error", "-y", "-i", audio_src,
+           "-ss", f"{head:.6f}", "-t", f"{dur:.6f}"]
+    if fade_at is not None:
+        cmd += ["-af", f"afade=t=out:st={fade_at:.4f}:d={CUT_FADE:.4f}"]
+    cmd += ["-c:a", "libvorbis", "-q:a", "6", "-ar", "44100",
+            os.path.join(outdir, music)]
+    subprocess.run(cmd, check=True)
 
     art = assets.artwork(art_src, outdir) if art_src else {}
     if art:
@@ -156,7 +190,7 @@ def build(audio_src, outdir, title, artist, *, bpm_hint=None, video_src=None,
     env = onset_envelope(yt)
     onsets, _ = pick_onsets(env)
     sustains = holds.find(yt, onsets, env, bpm, beat0)
-    grid, charts = chart.generate(yt, bpm, beat0, dur, sustains=sustains)
+    grid, charts = chart.generate(yt, bpm, beat0, chart_dur, sustains=sustains)
 
     samplestart = beat0 + int(grid["measures"] * 0.35) * 4 * period
     ssc = SSC_HEADER.format(
@@ -176,7 +210,9 @@ def build(audio_src, outdir, title, artist, *, bpm_hint=None, video_src=None,
     cleared = clear_cache(pack, os.path.basename(outdir))
 
     log(f"    trimmed {head:.2f}s head ({nbeats} beats) + "
-        f"{len(y)/SR - end:.2f}s tail -> {dur:.1f}s")
+        f"{len(y)/SR - end:.2f}s tail -> {dur:.1f}s"
+        + (f"  (cut at {chart_dur:.1f}s + {CUT_FADE:.0f}s fade)"
+           if fade_at is not None else ""))
     log(f"    {bpm:.4f} BPM  #OFFSET:{r['offset']:.4f}  "
         f"{grid['measures']} measures  ({len(sustains)} sustains found)")
     log(f"    cache entry {'cleared' if cleared else 'not present'}")
@@ -203,8 +239,14 @@ def main():
     ap.add_argument("--artisttranslit", default="")
     ap.add_argument("--bpm-hint", type=float, default=None,
                     help="rough BPM; helps the tempo search pick the right octave")
+    ap.add_argument("--cut", default=None,
+                    help="end the song early, e.g. 2:22 or 142. Snapped to a "
+                         "measure boundary and faded out")
     ap.add_argument("--songs-root", default=SONGS_ROOT)
-    ap.add_argument("--no-video", action="store_true")
+    ap.add_argument("--novideo", "--no-video", dest="novideo",
+                    action="store_true",
+                    help="skip the background video; with --url, skips "
+                         "downloading it at all")
     args = ap.parse_args()
 
     outdir = os.path.join(args.songs_root, safe_name(args.pack),
@@ -216,13 +258,14 @@ def main():
     try:
         if args.url:
             tmp = tempfile.mkdtemp(prefix="stepgen-")
-            print("  downloading...")
-            audio, art = download(args.url, tmp)
-            video = audio
-        if args.no_video:
+            print(f"  downloading{' (audio only)' if args.novideo else ''}...")
+            audio, art = download(args.url, tmp, want_video=not args.novideo)
+            video = None if args.novideo else audio
+        if args.novideo:
             video = None
         build(audio, outdir, args.title, args.artist, bpm_hint=args.bpm_hint,
               video_src=video, art_src=art,
+              cut=parse_time(args.cut) if args.cut else None,
               titletranslit=args.titletranslit,
               artisttranslit=args.artisttranslit)
     finally:

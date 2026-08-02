@@ -50,6 +50,7 @@ the relevant cache entry but the game only re-reads at startup.
 | `calib.py` | detector timing bias vs synthetic ground truth |
 | `validate.py` | BPM/offset vs hand-synced charts in the local library |
 | `click.py` | metronome overlay for confirming sync by ear |
+| `skill/SKILL.md` | Claude Code skill; symlink it into `~/.claude/skills/` |
 
 ## Two constants that were measured
 
@@ -70,7 +71,7 @@ on ogg in the first place.
 
 ## Known gaps
 
-- No mines.
+- Mines are deliberately not implemented and are not wanted.
 - No pattern vocabulary. The search minimises awkwardness, which produces
   comfortable but characterless charts — panel usage comes out almost
   perfectly uniform, where real charts are built from recognisable shapes

@@ -1,0 +1,107 @@
+---
+name: stepfile
+description: Generate a complete ITGMania/StepMania song folder (.ssc with five difficulties, OGG audio, banner/background/jacket artwork, background video) from a YouTube URL or a local audio file. Use when the user wants to chart a song, make a stepfile, add a song to their ITGMania library, or asks about BPM/offset detection for a rhythm game.
+---
+
+# Stepfile generator
+
+Builds a playable ITGMania song folder from audio. Timing is measured against
+the signal, not guessed; note placement uses a foot-position model so the
+charts alternate feet instead of scattering arrows randomly.
+
+Code lives in `/home/inggo/itgmania/stepgen`. Run everything from that
+directory — the modules import each other by bare name.
+
+## Building a song
+
+From YouTube (downloads audio, video and thumbnail automatically):
+
+```bash
+cd /home/inggo/itgmania/stepgen
+python3 stepgen.py --url "https://www.youtube.com/watch?v=ID" \
+    --title "Song Title" --artist "Artist" --pack "Pack Name"
+```
+
+From local files:
+
+```bash
+python3 stepgen.py --audio path/to/song.flac \
+    --video path/to/mv.mp4 --art path/to/cover.png \
+    --title "Song Title" --artist "Artist" --pack "Pack Name" \
+    --titletranslit "Romanised Title" --artisttranslit "Romanised Artist"
+```
+
+Useful flags: `--bpm-hint N` (see below), `--no-video`, `--songs-root DIR`.
+
+## Always verify the result
+
+```bash
+python3 review.py "/home/inggo/itgmania/Songs/<Pack>/<Song>/song.ssc"
+```
+
+`review.py` re-reads the file from disk and re-derives footing independently
+of the generator, so a bug in `chart.py` cannot hide from it. Check:
+
+- `structure OK` — no malformed lines, no unmatched hold heads
+- `dbl%` and `cross%` in low single digits
+- `bal` above ~0.8 — panel usage across L/D/U/R. A low value means the search
+  has collapsed onto a subset of the arrows, which has happened before.
+
+Report these numbers rather than the generator's own output.
+
+## The BPM octave is the one thing to confirm with the user
+
+Tempo detection cannot reliably distinguish 90 from 180 BPM — both fit the
+same grid, and a busy 8th-note groove looks identical to a half-time beat.
+Getting it wrong does not move any arrow, but it does set the measure length,
+and measure lines that disagree with musical bars make later hand-editing
+painful.
+
+When it is ambiguous, generate a click track and ask the user which one puts
+the accent on the musical "one":
+
+```bash
+python3 click.py <audio> <start_s> <length_s> "[(90.0,0.47,'a'),(180.0,0.47,'b')]"
+```
+
+Then pass the answer as `--bpm-hint`. Ask about the *downbeat*, not the tempo —
+people judge bar position well and tempo octaves badly.
+
+## Gotchas that have already bitten
+
+- **ITGMania caches parsed songs.** A rebuild appears to do nothing until the
+  cache entry is dropped. `stepgen.py` does this automatically; if editing a
+  `.ssc` by hand, remove `~/.itgmania/Cache/Songs/Songs_<Pack>_<Song>`.
+- **Always tell the user to restart ITGMania** after a build.
+- **MV rips usually have digital silence** at both ends; the build trims it,
+  by a whole number of beats at the head so `#OFFSET` survives untouched.
+- **The background video is trimmed to match the audio.** Any change to the
+  trim must apply to both or the video drifts.
+- **Never round the BPM to an integer.** A 0.01 BPM error accumulates into
+  tens of milliseconds by the end of a song.
+
+## Checking the analysis itself
+
+```bash
+python3 calib.py       # detector timing bias against synthetic hits; expect ~0ms
+python3 validate.py 20 # BPM/offset vs hand-synced charts in the user's library
+```
+
+`validate.py` reports per-codec. Trust only the **ogg** rows — mp3-backed
+charts scatter by 100ms+ because of encoder delay, which is exactly why packs
+standardise on ogg.
+
+Two constants were measured, not chosen, and must not be "tidied":
+`FRAME_OFFSET` in `analyze.py` and `ITG_SYNC_BIAS` in `timing.py`. Re-run the
+scripts above after touching the analysis code.
+
+## Known gaps
+
+**Mines are deliberately not implemented — the user does not want them. Do
+not add them or propose them.**
+
+No pattern vocabulary — the placement search minimises awkwardness, which
+yields comfortable but characterless charts; staircases and box steps would
+need either hand-authored templates or n-grams learned from the user's
+existing packs. Difficulty meters are estimated from density and tend to read
+low; they are a starting point, not a verdict.
