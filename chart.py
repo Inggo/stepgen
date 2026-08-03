@@ -13,10 +13,15 @@ import numpy as np
 from analyze import onset_envelope, FPS, FRAME_OFFSET, SR
 from bands import band_envelopes
 import corpus
+import structure
 
 # Below this (relative to the song's loudest point) there is nothing to step
-# on -- lead-in silence, fades, the gap after the last chord.
+# on -- lead-in silence, the gap after the last chord.
 SILENCE_DB = -38.0
+# Charts stop at the last moment this loud. A fade-out stays well above
+# SILENCE_DB while becoming inaudible in practice, so notes kept being placed
+# over music the player can no longer hear.
+AUDIBLE_DB = -20.0
 
 # Placement samples from a distribution rather than minimising a cost.
 #
@@ -146,10 +151,14 @@ def select(grid, tier, act):
     budget = (0.45 + 0.55 * act) * tier.nps * measure_seconds
 
     loud = grid["loudness"]
+    audible = np.where(loud > AUDIBLE_DB)[0]
+    last_audible = audible[-1] if len(audible) else len(loud)
 
     chosen = []
     for m in range(measures):
         base = m * ROWS_PER_MEASURE
+        if base > last_audible:
+            break
         if loud[base:base + ROWS_PER_MEASURE].max() < SILENCE_DB:
             continue
         rows = [r for r in range(0, ROWS_PER_MEASURE, tier.step_rows)]
@@ -165,7 +174,7 @@ def select(grid, tier, act):
             # song straddle the boundary between silence and music, so a
             # measure-level test happily drops notes into the lead-in or the
             # fade-out. Downbeats are worth keeping, but not in silence.
-            if loud[base + r] < SILENCE_DB:
+            if loud[base + r] < SILENCE_DB or base + r > last_audible:
                 continue
             if sal[base + r] <= 0.0 and r != 0:
                 continue
@@ -373,6 +382,67 @@ def to_events(rows, path, measures):
     return events
 
 
+def apply_repeats(events, src_map):
+    """Copy the steps of a repeated section onto its later occurrences.
+
+    This is what makes a chart feel authored. Sampling each chorus
+    independently gives three musically identical sections three unrelated
+    step patterns, which reads as having no patterns at all.
+    """
+    out = {r: dict(cols) for r, cols in events.items()}
+    for start, source, length in structure.spans(src_map):
+        lo, hi = start * ROWS_PER_MEASURE, (start + length) * ROWS_PER_MEASURE
+        for r in [r for r in out if lo <= r < hi]:
+            del out[r]
+        shift = (start - source) * ROWS_PER_MEASURE
+        src_lo, src_hi = source * ROWS_PER_MEASURE, (source + length) * ROWS_PER_MEASURE
+        for r, cols in events.items():
+            if src_lo <= r < src_hi:
+                out[r + shift] = dict(cols)
+    return out
+
+
+def drop_inaudible(events, loud):
+    """Re-apply the loudness gate after copying.
+
+    apply_repeats writes notes at positions select() never looked at, so a
+    section repeated near the end lands its copy in the fade-out. The gate
+    has to be enforced again afterwards, not only during selection.
+    """
+    audible = np.where(loud > AUDIBLE_DB)[0]
+    last = audible[-1] if len(audible) else len(loud)
+    return {r: cols for r, cols in events.items()
+            if r <= last and (r >= len(loud) or loud[r] >= SILENCE_DB)}
+
+
+def sanitise_holds(events):
+    """Repair holds broken by copying.
+
+    A copied section can carry in a hold head whose release sat outside the
+    copied range, or land a step on top of a hold that was already open.
+    Rather than reason about every boundary case, fix it after the fact:
+    demote unmatched heads to plain steps and drop orphaned releases.
+    """
+    open_at = {}
+    for r in sorted(events):
+        for c, ch in sorted(events[r].items()):
+            if ch == "2":
+                if c in open_at:
+                    events[open_at[c]][c] = "1"
+                open_at[c] = r
+            elif ch == "3":
+                if c in open_at:
+                    del open_at[c]
+                else:
+                    del events[r][c]
+            elif ch == "1" and c in open_at:
+                events[open_at[c]][c] = "1"
+                del open_at[c]
+    for c, r in open_at.items():
+        events[r][c] = "1"
+    return {r: cols for r, cols in events.items() if cols}
+
+
 def to_measures(events, measures):
     """Render events into .ssc measure blocks at minimal valid resolution."""
     per_measure = {}
@@ -413,6 +483,7 @@ def generate(y, bpm, beat0, duration, sustains=(), seed=0):  # noqa: C901
     """Build every difficulty for one song."""
     grid = build_grid(y, bpm, beat0, duration)
     act = activity(grid)
+    src_map, _ = structure.analyse(y, bpm, beat0, grid["measures"])
     charts = []
     for tier in TIERS:
         rows = select(grid, tier, act)
@@ -420,8 +491,10 @@ def generate(y, bpm, beat0, duration, sustains=(), seed=0):  # noqa: C901
                      sustains=sustains, seed=seed)
         assert len(path) == len(rows), f"{tier.name}: {len(path)} != {len(rows)}"
         events = to_events(rows, path, grid["measures"])
+        events = apply_repeats(events, src_map)
+        events = sanitise_holds(drop_inaudible(events, grid["loudness"]))
         notes = to_measures(events, grid["measures"])
-        counts = np.array([len(p) for p, _ in path])
+        counts = np.array([len(cols) for cols in events.values()])
 
         feats = measure_chart(notes, bpm, beat0)
         tier.meter = corpus.predict_meter(feats) if feats else 1
