@@ -22,6 +22,9 @@ SILENCE_DB = -38.0
 # SILENCE_DB while becoming inaudible in practice, so notes kept being placed
 # over music the player can no longer hear.
 AUDIBLE_DB = -20.0
+# A burst has to sit in a genuinely loud passage. Quiet parts can still be
+# rhythmically busy, but a run of 16ths there reads as a mistake.
+BURST_MIN_DB = -9.0
 
 # Placement samples from a distribution rather than minimising a cost.
 #
@@ -53,7 +56,8 @@ LEFT, RIGHT = 0, 1
 class Difficulty:
     def __init__(self, name, meter, step_rows, nps, jumps, jump_gap, crossovers,
                  holds=0.0, hold_rate=0.03, physical=0.25, jump_rest=1.0,
-                 jump_rest_secs=0.0):
+                 jump_rest_secs=0.0, burst_rows=None, burst_rate=0.0,
+                 jacks=False):
         self.name = name          # StepMania difficulty slot
         self.meter = meter        # displayed block rating
         self.step_rows = step_rows  # grid divisor: 12=4ths, 6=8ths, 3=16ths
@@ -80,6 +84,16 @@ class Difficulty:
         # loses the musical spacing that makes the lower tiers readable.
         self.jump_rest = jump_rest
         self.jump_rest_secs = jump_rest_secs
+        # Finer grid allowed in a minority of measures, and how many.
+        # Without this a tier's whole vocabulary is one note colour, and a
+        # difficulty differs from the one below it only in how many notes it
+        # has -- which reads as the same chart, slightly busier.
+        self.burst_rows = burst_rows
+        self.burst_rate = burst_rate
+        # Whether the same panel may repeat back-to-back at speed. A jack
+        # inside a run is a real technique, but it belongs to the top tier;
+        # below that a burst should travel across the pad.
+        self.jacks = jacks
 
 
 TIERS = [
@@ -91,8 +105,10 @@ TIERS = [
     # Hard is where the absolute floor does the work: 300ms lets a jump into
     # an 8th through at 90 BPM, where there is time for it, and blocks the
     # same pattern at 138 and above, where there is not.
-    Difficulty("Hard",      8,  6, 5.2, 0.035, 1.6, 14.0,   4.0, 0.040, 0.30, 0.4, 0.30),
-    Difficulty("Challenge", 11, 3, 8.0, 0.060, 1.0,  7.0,   6.0, 0.050, 0.25, 0.0, 0.15),
+    Difficulty("Hard",      8,  6, 5.2, 0.035, 1.6, 14.0,   4.0, 0.040, 0.30, 0.4, 0.30,
+               burst_rows=3, burst_rate=0.18),
+    Difficulty("Challenge", 11, 3, 8.0, 0.060, 1.0,  7.0,   6.0, 0.050, 0.25, 0.0, 0.15,
+               jacks=True),
 ]
 
 
@@ -178,6 +194,32 @@ def select(grid, tier, act, section_mult=None):
     audible = np.where(loud > AUDIBLE_DB)[0]
     last_audible = audible[-1] if len(audible) else len(loud)
 
+    # Pick the measures that earn a burst: those whose onsets actually fall
+    # between the 8ths. Scattering 16ths wherever there is room would just be
+    # noise; a burst has to be something the music is already doing.
+    bursts = set()
+    if tier.burst_rows and tier.burst_rate > 0:
+        score = []
+        for m in range(measures):
+            base = m * ROWS_PER_MEASURE
+            between = [sal[base + r]
+                       for r in range(0, ROWS_PER_MEASURE, tier.burst_rows)
+                       if r % tier.step_rows != 0]
+            s = float(np.mean(between)) if between else 0.0
+            # Weight by how intense the passage actually is. Onset salience
+            # is normalised against its local surroundings, so a mellow
+            # section with a light hi-hat scores as highly as a loud one --
+            # which is how a burst landed in a quiet part of the song.
+            if loud[base:base + ROWS_PER_MEASURE].max() < BURST_MIN_DB:
+                s = 0.0
+            if section_mult is not None:
+                s *= float(section_mult[m])
+            score.append(s)
+        n = int(measures * tier.burst_rate)
+        if n:
+            ranked = np.argsort(score)[::-1]
+            bursts = {int(m) for m in ranked[:n] if score[m] > 0}
+
     chosen = []
     for m in range(measures):
         base = m * ROWS_PER_MEASURE
@@ -185,9 +227,12 @@ def select(grid, tier, act, section_mult=None):
             break
         if loud[base:base + ROWS_PER_MEASURE].max() < SILENCE_DB:
             continue
-        rows = [r for r in range(0, ROWS_PER_MEASURE, tier.step_rows)]
+        step = tier.burst_rows if m in bursts else tier.step_rows
+        rows = [r for r in range(0, ROWS_PER_MEASURE, step)]
         scored = sorted(rows, key=lambda r: -sal[base + r])
-        n = int(round(budget[m]))
+        # A burst measure needs the extra notes too, or the finer grid just
+        # spreads the same count around and no run appears.
+        n = int(round(budget[m] * (1.6 if m in bursts else 1.0)))
         if n <= 0:
             continue
         keep = []
@@ -279,6 +324,11 @@ def step_cost(foot, p, lf, rf, last, recent, pin, gap, tier):
     if p == here:                       # foot is already standing there
         c += 2.5 if gap >= 0.25 else 5.0
     if recent and recent[-1] == p:
+        # At speed this is a jack. A cost alone is not enough: scaled by a
+        # low physical weight it still leaves roughly a one-in-three chance,
+        # which is how bursts ended up hammering one arrow.
+        if gap < 0.30 and not tier.jacks:
+            return None
         c += 1.5 if gap >= 0.25 else 4.0
     if p == other and pin is None:
         c += 2.0
@@ -457,6 +507,50 @@ def drop_inaudible(events, loud):
             if r <= last and (r >= len(loud) or loud[r] >= SILENCE_DB)}
 
 
+def fix_jacks(events, bpm, beat0, tier):
+    """Break up same-panel repeats created by copying.
+
+    place() refuses jacks below Challenge, but apply_repeats splices whole
+    measures in afterwards, so a copied block's first note can land on the
+    same panel as whatever now precedes it. The constraint has to be
+    re-imposed once the notes are in their final order.
+    """
+    if tier.jacks:
+        return events
+    period = 60.0 / bpm
+    rows = sorted(events)
+    held = set()
+    prev = None                       # (row, column) of the last single note
+
+    for r in rows:
+        cols = events[r]
+        for c, ch in cols.items():
+            if ch == "2":
+                held.add(c)
+            elif ch == "3":
+                held.discard(c)
+        singles = [c for c, ch in cols.items() if ch == "1"]
+        if len(singles) != 1:
+            prev = None               # jumps reset the run
+            continue
+        col = singles[0]
+        if prev is not None:
+            gap = (r - prev[0]) / 12.0 * period
+            if gap < 0.30 and col == prev[1]:
+                # Anything but the panel just used, and not one under a hold.
+                options = [p for p in range(4)
+                           if p != prev[1] and p not in held and p not in cols]
+                if options:
+                    ax, ay = PANELS[prev[1]]
+                    options.sort(key=lambda p: (PANELS[p][0] - ax) ** 2
+                                 + (PANELS[p][1] - ay) ** 2)
+                    col = options[0]
+                    del cols[singles[0]]
+                    cols[col] = "1"
+        prev = (r, col)
+    return events
+
+
 def sanitise_holds(events):
     """Repair holds broken by copying.
 
@@ -550,6 +644,7 @@ def generate(y, bpm, beat0, duration, sustains=(), sections=None, head=0.0,
         events = to_events(rows, path, grid["measures"])
         events = apply_repeats(events, src_map)
         events = sanitise_holds(drop_inaudible(events, grid["loudness"]))
+        events = fix_jacks(events, bpm, beat0, tier)
         notes = to_measures(events, grid["measures"])
         # Only heads count as notes; "3" is a hold release, not something the
         # player steps on.

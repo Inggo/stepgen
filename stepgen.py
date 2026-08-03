@@ -316,9 +316,14 @@ def rechart(outdir, sections=None, quiet=False):
 
     # Carry forward section labels unless new ones are supplied.
     kept = re.search(r"^// stepgen-sections: (.*)$", txt, re.M)
-    if sections:
+    if sections is not None:
+        # An explicit --sections replaces whatever is stored, and an empty
+        # one clears it, returning the song to automatic detection. Testing
+        # truthiness here instead would make --sections '' silently keep the
+        # old labels.
         header = re.sub(r"^// stepgen-sections: .*$", "", header,
                         flags=re.M).rstrip() + "\n"
+        sections = sections or None
     elif kept:
         sections = kept.group(1).strip()
     hm = re.search(r"^// stepgen-head: ([\d.]+)$", txt, re.M)

@@ -29,9 +29,15 @@ def resolve(path, bpm_hint=None):
         comb_bpm, comb_t0, _ = refine(env, bpm_hint)
     else:
         peaks = coarse_tempo(env)
-        rough_bpm, rough_t0, _ = refine(env, peaks[0][0])
+        rough_bpm, rough_t0, rough_fit = refine(env, peaks[0][0])
         settled, _ = resolve_octave(env, rough_bpm, rough_t0)
-        comb_bpm, comb_t0, _ = refine(env, settled)
+        comb_bpm, comb_t0, comb_fit = refine(env, settled)
+        # resolve_octave decides by offbeat energy alone, which cannot tell a
+        # busy 8th-note groove from a half-time beat. Never let it override a
+        # tempo that actually fits better -- it doubled Bubblin' from a
+        # correct 99 to 198, and every chart built on that was wrong.
+        if comb_fit < rough_fit:
+            comb_bpm, comb_t0, comb_fit = rough_bpm, rough_t0, rough_fit
 
     times, strengths = pick_onsets(env)
     bpm, t0, res, used, total = fit(times, strengths, comb_bpm, comb_t0)

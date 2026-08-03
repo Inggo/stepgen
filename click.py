@@ -16,7 +16,7 @@ def click(freq, dur=0.045, amp=0.5):
     return amp * env * np.sin(2 * np.pi * freq * t)
 
 
-def build(path, bpm, beat0, start, length, out):
+def build(path, bpm, beat0, start, length, out, beats_per_bar=4):
     raw = subprocess.run(
         ["ffmpeg", "-nostdin", "-v", "error", "-ss", str(start),
          "-t", str(length), "-i", path,
@@ -36,7 +36,7 @@ def build(path, bpm, beat0, start, length, out):
         i = int(round(t * SR))
         if i >= len(y):
             break
-        c = hi if k % 4 == 0 else lo
+        c = hi if k % beats_per_bar == 0 else lo
         n = min(len(c), len(y) - i)
         if i >= 0:
             y[i:i + n] += c[:n]
@@ -47,10 +47,15 @@ def build(path, bpm, beat0, start, length, out):
         ["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "f32le", "-ac", "1",
          "-ar", str(SR), "-i", "-", out],
         input=y.astype(np.float32).tobytes(), check=True)
-    print(f"  wrote {out}  ({bpm} BPM, downbeat every {4*period:.3f}s)")
+    print(f"  wrote {out}  ({bpm:.2f} BPM, {beats_per_bar} beats/bar, "
+          f"downbeat every {beats_per_bar*period:.3f}s)")
 
 
 if __name__ == "__main__":
     path, start, length = sys.argv[1], float(sys.argv[2]), float(sys.argv[3])
-    for bpm, beat0, tag in eval(sys.argv[4]):
-        build(path, bpm, beat0, start, length, f"click_{tag}.wav")
+    # Entries are (bpm, beat0, tag) or (bpm, beat0, tag, beats_per_bar).
+    for entry in eval(sys.argv[4]):
+        bpm, beat0, tag = entry[:3]
+        bars = entry[3] if len(entry) > 3 else 4
+        build(path, bpm, beat0, start, length,
+              f"click_{tag}.wav", beats_per_bar=bars)
