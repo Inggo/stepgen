@@ -50,6 +50,58 @@ def artwork(thumbnail, outdir):
     return made
 
 
+import json, re
+
+# Target integrated loudness. The pack sits between -3.9 and -9.4 LUFS, so
+# this keeps most songs within a couple of dB of where they already are while
+# lifting quiet outliers into line. TP of -1 dBTP also fixes true-peak
+# clipping: several source masters measure above 0 dBTP as delivered.
+TARGET_LUFS = -7.0
+TARGET_TP = -1.0
+
+
+def measure_loudness(src, pre_args=(), filters=()):
+    """Pass one of a two-pass loudnorm, measured on the audio that ships.
+
+    Measuring the trimmed and faded audio, not the raw source, matters: the
+    trim removes silence and the fade changes the tail, both of which move
+    the integrated figure.
+    """
+    chain = list(filters) + [
+        f"loudnorm=I={TARGET_LUFS}:TP={TARGET_TP}:print_format=json"]
+    out = subprocess.run(
+        ["ffmpeg", "-nostdin", "-hide_banner", *pre_args, "-i", src,
+         "-af", ",".join(chain), "-f", "null", "-"],
+        capture_output=True, text=True, stdin=subprocess.DEVNULL).stderr
+    # loudnorm prints its JSON last, spanning several lines. Take the final
+    # braced block rather than pattern-matching the contents.
+    i, j = out.rfind("{"), out.rfind("}")
+    if i == -1 or j <= i:
+        return None
+    try:
+        return json.loads(out[i:j + 1])
+    except json.JSONDecodeError:
+        return None
+
+
+def loudnorm_filter(stats):
+    """Pass two: apply the measured correction.
+
+    linear=true means a single gain rather than dynamic compression, so the
+    music's own dynamics survive untouched. ffmpeg falls back to dynamic mode
+    on its own if the gain needed would breach the true-peak ceiling.
+    """
+    if not stats:
+        return f"loudnorm=I={TARGET_LUFS}:TP={TARGET_TP}"
+    return (f"loudnorm=I={TARGET_LUFS}:TP={TARGET_TP}:LRA=11"
+            f":measured_I={stats['input_i']}"
+            f":measured_TP={stats['input_tp']}"
+            f":measured_LRA={stats['input_lra']}"
+            f":measured_thresh={stats['input_thresh']}"
+            f":offset={stats.get('target_offset', 0)}"
+            f":linear=true:print_format=summary")
+
+
 def video(src, outdir, head, dur, height=720, fps=30, crf=28, name="bg.mp4"):
     """Trim and re-encode the music video to match the trimmed audio.
 

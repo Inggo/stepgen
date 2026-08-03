@@ -142,7 +142,8 @@ def clear_cache(pack, song):
 
 def build(audio_src, outdir, title, artist, *, bpm_hint=None, video_src=None,
           art_src=None, titletranslit="", artisttranslit="", credit="stepgen",
-          lead_in=1.2, tail=2.0, cut=None, sections=None, quiet=False):
+          lead_in=1.2, tail=2.0, cut=None, sections=None, normalize=True,
+          quiet=False):
     os.makedirs(outdir, exist_ok=True)
     log = (lambda *a: None) if quiet else print
 
@@ -170,15 +171,29 @@ def build(audio_src, outdir, title, artist, *, bpm_hint=None, video_src=None,
         fade_at = chart_dur
         dur = min(len(y) / SR - head, chart_dur + CUT_FADE)
 
-    log("  audio...")
     music = "song.ogg"
+    filters = []
+    if fade_at is not None:
+        filters.append(f"afade=t=out:st={fade_at:.4f}:d={CUT_FADE:.4f}")
+
+    if normalize:
+        log("  measuring loudness...")
+        stats = assets.measure_loudness(
+            audio_src, ["-ss", f"{head:.6f}", "-t", f"{dur:.6f}"], filters)
+        if stats:
+            log(f"    {float(stats['input_i']):+.1f} LUFS, "
+                f"{float(stats['input_tp']):+.1f} dBTP -> "
+                f"{assets.TARGET_LUFS:.1f} LUFS")
+        filters.append(assets.loudnorm_filter(stats))
+
+    log("  audio...")
     # -vn is essential, not tidiness: when the source is a video file, ffmpeg
     # will happily map its video stream into the Ogg container and re-encode
     # it to Theora, which takes many minutes and bloats the file.
     cmd = ["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", audio_src, "-vn",
            "-ss", f"{head:.6f}", "-t", f"{dur:.6f}"]
-    if fade_at is not None:
-        cmd += ["-af", f"afade=t=out:st={fade_at:.4f}:d={CUT_FADE:.4f}"]
+    if filters:
+        cmd += ["-af", ",".join(filters)]
     cmd += ["-c:a", "libvorbis", "-q:a", "6", "-ar", "44100",
             os.path.join(outdir, music)]
     subprocess.run(cmd, check=True)
@@ -240,6 +255,41 @@ def build(audio_src, outdir, title, artist, *, bpm_hint=None, video_src=None,
             f"{s['holds']:>3} holds  {s['nps']:.2f} nps "
             f"(peak {s['peak_nps']:.1f})")
     return charts
+
+
+def renormalize(outdir, quiet=False):
+    """Bring an already-built song.ogg to the loudness target, in place.
+
+    Rebuilding from source would avoid a second Vorbis generation, but the
+    source is often gone -- a --url build downloads to a temp directory and
+    cleans it up. For what is essentially a gain change the extra encode is
+    a fair trade for being able to fix a song at all.
+    """
+    log = (lambda *a: None) if quiet else print
+    music = os.path.join(outdir, "song.ogg")
+    if not os.path.exists(music):
+        raise SystemExit(f"no song.ogg in {outdir}")
+
+    stats = assets.measure_loudness(music)
+    if not stats:
+        raise SystemExit("could not measure loudness")
+    before = float(stats["input_i"])
+    if abs(before - assets.TARGET_LUFS) < 0.3:
+        log(f"  {before:+.1f} LUFS, already on target")
+        return
+
+    tmp = music + ".tmp.ogg"
+    subprocess.run(
+        ["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", music, "-vn",
+         "-af", assets.loudnorm_filter(stats),
+         "-c:a", "libvorbis", "-q:a", "6", "-ar", "44100", tmp],
+        check=True, stdin=subprocess.DEVNULL)
+    os.replace(tmp, music)
+
+    after = assets.measure_loudness(music)
+    log(f"  {before:+.1f} -> {float(after['input_i']):+.1f} LUFS  "
+        f"(peak {float(stats['input_tp']):+.1f} -> "
+        f"{float(after['input_tp']):+.1f} dBTP)")
 
 
 def rechart(outdir, sections=None, quiet=False):
@@ -334,6 +384,11 @@ def main():
                     help="romanised artist, same purpose")
     ap.add_argument("--bpm-hint", type=float, default=None,
                     help="rough BPM; helps the tempo search pick the right octave")
+    ap.add_argument("--no-normalize", dest="normalize", action="store_false",
+                    help="skip loudness normalisation")
+    ap.add_argument("--renormalize", action="store_true",
+                    help="re-encode an existing song.ogg to the loudness "
+                         "target, without rebuilding anything else")
     ap.add_argument("--sections", default=None,
                     help='optional section starts and roles, e.g. '
                          '"0:00=chorus, 0:14=verse, 0:42=prechorus". Use '
@@ -353,12 +408,18 @@ def main():
                           safe_name(args.title))
     print(f"{args.title} -> {outdir}")
 
+    if args.renormalize:
+        renormalize(outdir)
+        clear_cache(safe_name(args.pack), safe_name(args.title))
+        print("  done. Restart ITGMania to pick it up.")
+        return
     if args.rechart:
         rechart(outdir, sections=args.sections)
         print("  done. Restart ITGMania to pick it up.")
         return
     if not (args.url or args.audio):
-        raise SystemExit("need one of --url, --audio or --rechart")
+        raise SystemExit("need one of --url, --audio, --rechart or "
+                         "--renormalize")
     if not args.artist:
         raise SystemExit("--artist is required when building a new song")
 
