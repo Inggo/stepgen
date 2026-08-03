@@ -45,6 +45,34 @@ BURST_MIN_DB = -9.0
 NGRAM_WEIGHT = 1.0
 VARIETY_WEIGHT = 0.45
 
+# A same-panel repeat is a jack once it comes faster than a quarter note; at
+# quarter spacing and slower it is just two steps that happen to share an
+# arrow. Expressed in beats rather than seconds because a fixed 300ms is an
+# 8th at 99 BPM and a 16th at 200 -- the tempo-blind version let every 8th
+# jack through on the slower songs.
+JACK_BEATS = 0.75
+
+# No double-step inside an 8th run: the same foot is only asked again once the
+# beat has come back around. Musical for the same reason, and the error runs
+# both ways -- a fixed 420ms reads as "no 8th doubles" at 90 BPM but as "no
+# quarter doubles either" at 157, which together with a crossover ban leaves
+# whole passages with no legal footing at all.
+DOUBLE_BEATS = 0.75
+# ...floored in wall-clock terms, because past ~200 BPM even a quarter is quick.
+DOUBLE_FLOOR = 0.22
+
+
+def tempo_limits(tier, period):
+    """Gap thresholds that depend on the tempo, not only on the tier.
+
+    The top tier opts out of both: a jack and a leg switch mid-stream are
+    real techniques, and it is the one difficulty that should demand them.
+    """
+    if tier.jacks:
+        return 0.0, 0.0
+    return period * JACK_BEATS, max(DOUBLE_FLOOR, period * DOUBLE_BEATS)
+
+
 ROWS_PER_MEASURE = 48          # 12 per beat: supports both 16ths and 12ths
 VALID_ROWS = (4, 8, 12, 16, 24, 32, 48)
 
@@ -57,7 +85,7 @@ class Difficulty:
     def __init__(self, name, meter, step_rows, nps, jumps, jump_gap, crossovers,
                  holds=0.0, hold_rate=0.03, physical=0.25, jump_rest=1.0,
                  jump_rest_secs=0.0, burst_rows=None, burst_rate=0.0,
-                 jacks=False):
+                 jacks=False, hold_gap=0.0, onbeat_bias=0.0):
         self.name = name          # StepMania difficulty slot
         self.meter = meter        # displayed block rating
         self.step_rows = step_rows  # grid divisor: 12=4ths, 6=8ths, 3=16ths
@@ -90,23 +118,42 @@ class Difficulty:
         # has -- which reads as the same chart, slightly busier.
         self.burst_rows = burst_rows
         self.burst_rate = burst_rate
-        # Whether the same panel may repeat back-to-back at speed. A jack
-        # inside a run is a real technique, but it belongs to the top tier;
-        # below that a burst should travel across the pad.
+        # Whether the same panel may repeat back-to-back at speed, and by the
+        # same token whether a leg switch may land mid-stream (see
+        # tempo_limits). Both are real techniques that belong to the top tier;
+        # below it a run should alternate and travel across the pad.
+        #
+        # Both are refused outright rather than priced. A cost is the wrong
+        # tool: sampling from logits means even an expensive option comes up
+        # sometimes, and "sometimes" inside an 8th run is what a player feels
+        # as an impossible step. On a keyboard neither costs anything, which
+        # is why such charts read as fine on screen and hurt to dance.
         self.jacks = jacks
+        # Minimum gap between notes anywhere inside a hold. One foot is pinned,
+        # so everything underneath is a single-foot run -- the free foot has to
+        # cover twice the ground with half the limbs.
+        self.hold_gap = hold_gap
+        # How strongly a note on the beat is preferred over one between beats,
+        # in units of the measure's mean salience. Off-beat notes are only
+        # comfortable once the pulse is already established underneath them.
+        self.onbeat_bias = onbeat_bias
 
 
 TIERS = [
-    Difficulty("Beginner",  1, 12, 1.2, 0.000, 0.0, np.inf, 0.0, 0.000, 1.10, 2.0, 0.00),
+    Difficulty("Beginner",  1, 12, 1.2, 0.000, 0.0, np.inf, 0.0, 0.000, 1.10, 2.0, 0.00,
+               onbeat_bias=1.00),
     # Easy needs 8ths: at slower tempos a 4ths-only chart hits the same
     # density ceiling as Beginner and the two become indistinguishable.
-    Difficulty("Easy",      3,  6, 2.0, 0.000, 0.0, np.inf, 2.0, 0.020, 0.80, 2.0, 0.00),
-    Difficulty("Medium",    5,  6, 3.4, 0.015, 2.4, np.inf, 3.0, 0.030, 0.50, 1.0, 0.00),
+    Difficulty("Easy",      3,  6, 2.0, 0.000, 0.0, np.inf, 2.0, 0.020, 0.80, 2.0, 0.00,
+               hold_gap=0.45, onbeat_bias=0.80),
+    Difficulty("Medium",    5,  6, 3.4, 0.015, 2.4, np.inf, 3.0, 0.030, 0.50, 1.0, 0.00,
+               hold_gap=0.35, onbeat_bias=0.55),
     # Hard is where the absolute floor does the work: 300ms lets a jump into
     # an 8th through at 90 BPM, where there is time for it, and blocks the
     # same pattern at 138 and above, where there is not.
     Difficulty("Hard",      8,  6, 5.2, 0.035, 1.6, 14.0,   4.0, 0.040, 0.30, 0.4, 0.30,
-               burst_rows=3, burst_rate=0.18),
+               burst_rows=3, burst_rate=0.18,
+               hold_gap=0.20, onbeat_bias=0.25),
     Difficulty("Challenge", 11, 3, 8.0, 0.060, 1.0,  7.0,   6.0, 0.050, 0.25, 0.0, 0.15,
                jacks=True),
 ]
@@ -229,7 +276,14 @@ def select(grid, tier, act, section_mult=None):
             continue
         step = tier.burst_rows if m in bursts else tier.step_rows
         rows = [r for r in range(0, ROWS_PER_MEASURE, step)]
-        scored = sorted(rows, key=lambda r: -sal[base + r])
+        # Break towards the beat. Salience alone will take a syncopated hit
+        # over the downbeat it sits next to whenever it is a hair louder, and
+        # a chart built that way asks the player to find the pulse from notes
+        # that are not on it. Scaled by the measure's own mean so the bias
+        # means the same thing in a quiet passage as in a loud one.
+        bias = tier.onbeat_bias * float(np.mean([sal[base + r] for r in rows]))
+        scored = sorted(rows, key=lambda r: -(sal[base + r]
+                                              + (bias if r % 12 == 0 else 0.0)))
         # A burst measure needs the extra notes too, or the finer grid just
         # spreads the same count around and no run appears.
         n = int(round(budget[m] * (1.6 if m in bursts else 1.0)))
@@ -250,7 +304,43 @@ def select(grid, tier, act, section_mult=None):
             keep.append(r)
         for r in sorted(keep):
             chosen.append(base + r)
-    return chosen
+    return align_runs(chosen, loud, tier)
+
+
+def align_runs(chosen, loud, tier, chain=6, min_run=3):
+    """Make every run of fast notes begin on a beat.
+
+    A stream that starts on the "and" gives the player nothing to sync the
+    first step against -- the pulse only appears one note in, by which point
+    the wrong foot is already leading. Real charts start runs on the beat and
+    let the syncopation happen inside them.
+
+    Preferred fix is to pull the run's start back onto the beat before it,
+    which keeps the run's length. Only when that slot is unusable does the
+    leading off-beat note get dropped instead.
+    """
+    if not chosen or tier.onbeat_bias <= 0:
+        return chosen
+    rows, taken, out = sorted(chosen), set(chosen), []
+    i = 0
+    while i < len(rows):
+        j = i
+        while j + 1 < len(rows) and rows[j + 1] - rows[j] <= chain:
+            j += 1
+        run = rows[i:j + 1]
+        if len(run) >= min_run and run[0] % 12:
+            beat = run[0] - run[0] % 12
+            if (beat not in taken and run[0] - beat <= chain
+                    and loud[beat] >= SILENCE_DB):
+                taken.add(beat)
+                run = [beat] + run
+            else:
+                while run and run[0] % 12:
+                    taken.discard(run[0])
+                    run.pop(0)
+        out.extend(run)
+        i = j + 1
+    return out
 
 
 def is_crossover(lf, rf):
@@ -295,9 +385,16 @@ def assign_holds(rows, times, sustains, tier, period, jump_rows, bounds=()):
             length = min(crossing) - cand
             if length < 24:               # under two beats is not a hold
                 continue
-        during = sum(1 for r in rowset if cand < r < cand + length)
-        if during > tier.holds:
+        under = [r for r in rowset if cand < r < cand + length]
+        if len(under) > tier.holds:
             continue
+        # Everything under a hold is danced on one foot, so it has to be
+        # slower than the same figure would be on two. The head counts: the
+        # step into a hold is the moment the free foot is furthest away.
+        if tier.hold_gap > 0 and under:
+            span = np.array([cand] + under)
+            if np.diff(times[span]).min() < tier.hold_gap:
+                continue
         # Keep holds apart; back to back they stop reading as accents.
         if any(abs(cand - o) < max(length, L) + 48 for o, L in out.items()):
             continue
@@ -306,7 +403,7 @@ def assign_holds(rows, times, sustains, tier, period, jump_rows, bounds=()):
     return out
 
 
-def step_cost(foot, p, lf, rf, last, recent, pin, gap, tier):
+def step_cost(foot, p, lf, rf, last, recent, pin, gap, tier, limits):
     """Physical awkwardness of stepping on panel `p` with `foot`.
 
     Returns None when the move is outright disallowed for this difficulty.
@@ -318,6 +415,10 @@ def step_cost(foot, p, lf, rf, last, recent, pin, gap, tier):
     # never free. While a foot is pinned by a hold the other has no choice,
     # so charging for it would be charging for something forced.
     if last == foot and pin is None:
+        # The other foot is always a candidate here, so refusing this one can
+        # never empty the candidate list.
+        if gap < limits[1]:
+            return None
         c += 12.0 if gap < 0.25 else \
              8.0 if gap < 0.50 else \
              4.0 if gap < 1.00 else 1.5
@@ -327,7 +428,7 @@ def step_cost(foot, p, lf, rf, last, recent, pin, gap, tier):
         # At speed this is a jack. A cost alone is not enough: scaled by a
         # low physical weight it still leaves roughly a one-in-three chance,
         # which is how bursts ended up hammering one arrow.
-        if gap < 0.30 and not tier.jacks:
+        if gap < limits[0] and not tier.jacks:
             return None
         c += 1.5 if gap >= 0.25 else 4.0
     if p == other and pin is None:
@@ -354,6 +455,7 @@ def place(rows, times, grid, tier, sustains=(), bounds=(), beam=24, seed=0):
     """Sample foot positions note by note. Returns panels and hold lengths."""
     rng = np.random.default_rng(seed)
     low, mid = grid["low"], grid["mid"]
+    limits = tempo_limits(tier, grid["period"])
     try:
         ngram = corpus.get_ngram_model()
     except (OSError, ValueError):
@@ -427,7 +529,8 @@ def place(rows, times, grid, tier, sustains=(), bounds=(), beam=24, seed=0):
             for p in range(4):
                 if pin is not None and p == other:
                     continue              # that panel is being held down
-                c = step_cost(foot, p, lf, rf, last, recent, pin, gap, tier)
+                c = step_cost(foot, p, lf, rf, last, recent, pin, gap, tier,
+                              limits)
                 if c is None:
                     continue
                 lp = ngram(recent)[p] if (ngram is not None and recent) else 0.0
@@ -507,48 +610,146 @@ def drop_inaudible(events, loud):
             if r <= last and (r >= len(loud) or loud[r] >= SILENCE_DB)}
 
 
-def fix_jacks(events, bpm, beat0, tier):
-    """Break up same-panel repeats created by copying.
+def fix_footing(events, bpm, tier, beam=32):
+    """Re-walk the finished chart and repair anything that cannot be footed.
 
-    place() refuses jacks below Challenge, but apply_repeats splices whole
-    measures in afterwards, so a copied block's first note can land on the
-    same panel as whatever now precedes it. The constraint has to be
-    re-imposed once the notes are in their final order.
+    place() enforces the foot model note by note, but apply_repeats splices
+    whole measures in afterwards, so a copied block's opening notes now follow
+    a foot state they were never sampled against. A run that alternated
+    cleanly in the source can land somewhere that forces a crossover or a leg
+    switch -- which is what a player feels as an impossible step even though
+    every rule was honoured at the moment the notes were chosen.
+
+    This subsumes the old jack pass: step_cost already refuses same-panel
+    repeats at speed, so re-imposing the whole model covers those too.
+
+    Columns are only rewritten where no footing at all survives, and then to
+    the nearest panel that revives one, so the chart's shape survives.
+
+    The search has to keep many foot states alive rather than commit to the
+    cheapest one. Whether a run is footable almost always depends on which
+    foot started it, and that is not visible until several notes later --
+    a pass that picks greedily at each note diverges from the footing place()
+    sampled, then "repairs" hundreds of notes that were never broken.
     """
-    if tier.jacks:
-        return events
     period = 60.0 / bpm
-    rows = sorted(events)
-    held = set()
-    prev = None                       # (row, column) of the last single note
+    limits = tempo_limits(tier, period)
+    start = (0, 3, None, (), None, None)   # lf, rf, last, recent, pin, pin_col
+    states, prev_t = {start: 0.0}, None
 
-    for r in rows:
+    for r in sorted(events):
         cols = events[r]
-        for c, ch in cols.items():
-            if ch == "2":
-                held.add(c)
-            elif ch == "3":
-                held.discard(c)
-        singles = [c for c, ch in cols.items() if ch == "1"]
-        if len(singles) != 1:
-            prev = None               # jumps reset the run
+        t = r / 12.0 * period
+        gap = t - prev_t if prev_t is not None else 1.0
+
+        # A release frees the pinned foot before this row is stepped.
+        freed = {}
+        for (lf, rf, last, recent, pin, pin_col), c in states.items():
+            if pin_col is not None and cols.get(pin_col) == "3":
+                pin, pin_col = None, None
+            k = (lf, rf, last, recent, pin, pin_col)
+            freed[k] = min(c, freed.get(k, np.inf))
+        states = freed
+
+        steps = sorted(c for c, ch in cols.items() if ch in "12")
+        if not steps:
             continue
-        col = singles[0]
-        if prev is not None:
-            gap = (r - prev[0]) / 12.0 * period
-            if gap < 0.30 and col == prev[1]:
-                # Anything but the panel just used, and not one under a hold.
-                options = [p for p in range(4)
-                           if p != prev[1] and p not in held and p not in cols]
-                if options:
-                    ax, ay = PANELS[prev[1]]
-                    options.sort(key=lambda p: (PANELS[p][0] - ax) ** 2
-                                 + (PANELS[p][1] - ay) ** 2)
-                    col = options[0]
-                    del cols[singles[0]]
-                    cols[col] = "1"
-        prev = (r, col)
+        prev_t = t
+
+        if len(steps) > 1:
+            # Both feet land, so the stance is fully determined; nothing here
+            # can be unfootable. Lower panel takes the left foot.
+            a, b = steps[0], steps[-1]
+            if PANELS[a][0] > PANELS[b][0]:
+                a, b = b, a
+            landed = {}
+            for (_, _, _, recent, pin, pin_col), c in states.items():
+                k = (a, b, None, (recent + (a, b))[-4:], pin, pin_col)
+                landed[k] = min(c, landed.get(k, np.inf))
+            states = _trim(landed, beam)
+            continue
+
+        col = steps[0]
+        # A hold head cannot move: its release sits on the same column rows
+        # later, and shifting one without the other strands both. Anything
+        # else already on this row is a release, so those panels are taken.
+        order = [col]
+        if cols[col] == "1":
+            order += sorted((p for p in range(4) if p != col and p not in cols),
+                            key=lambda p: dist(col, p))
+        for p in order:
+            nxt = _advance(states, p, cols[col] == "2", gap, tier, limits)
+            if nxt:
+                if p != col:
+                    cols[p] = cols.pop(col)
+                states = _trim(nxt, beam)
+                break
+        else:
+            # No panel works from any surviving stance -- only reachable when
+            # a hold has both feet committed. Leave the note alone and reset
+            # to a neutral stance so the rest of the chart is still judged.
+            states = {start: 0.0}
     return events
+
+
+def _advance(states, p, is_hold, gap, tier, limits):
+    out = {}
+    for (lf, rf, last, recent, pin, pin_col), cost in states.items():
+        if pin is not None and p == pin_col:
+            continue                  # that panel is being held down
+        for foot in (LEFT, RIGHT):
+            if pin == foot:
+                continue
+            c = step_cost(foot, p, lf, rf, last, recent, pin, gap, tier,
+                          limits)
+            if c is None:
+                continue
+            nlf = p if foot == LEFT else lf
+            nrf = p if foot == RIGHT else rf
+            npin = (foot, p) if is_hold else (pin, pin_col)
+            k = (nlf, nrf, foot, (recent + (p,))[-4:]) + npin
+            v = cost + c
+            if k not in out or v < out[k]:
+                out[k] = v
+    return out
+
+
+def _trim(states, beam):
+    kept = sorted(states.items(), key=lambda kv: kv[1])[:beam]
+    # Rebase so the running total cannot drift off into large floats over a
+    # few thousand notes; only differences ever matter.
+    base = kept[0][1]
+    return {k: v - base for k, v in kept}
+
+
+def fix_run_starts(events, tier, chain=6, min_run=3):
+    """Re-impose on-beat run starts after copying.
+
+    align_runs enforces this during selection, but apply_repeats splices whole
+    measures in afterwards and drop_inaudible takes notes away, either of
+    which can leave a run beginning between beats.
+
+    Only trimming is available at this stage. Pulling the start back onto the
+    beat would mean inventing a column, and a fabricated one lands without the
+    foot model having looked at it -- possibly inside an open hold.
+    """
+    if tier.onbeat_bias <= 0:
+        return events
+    rows, drop = sorted(events), set()
+    i = 0
+    while i < len(rows):
+        j = i
+        while j + 1 < len(rows) and rows[j + 1] - rows[j] <= chain:
+            j += 1
+        run, k = rows[i:j + 1], 0
+        # Never trim a row carrying a hold head or release: dropping either
+        # end leaves the other stranded.
+        while (len(run) - k >= min_run and run[k] % 12
+               and all(ch == "1" for ch in events[run[k]].values())):
+            drop.add(run[k])
+            k += 1
+        i = j + 1
+    return {r: cols for r, cols in events.items() if r not in drop}
 
 
 def sanitise_holds(events):
@@ -644,7 +845,8 @@ def generate(y, bpm, beat0, duration, sustains=(), sections=None, head=0.0,
         events = to_events(rows, path, grid["measures"])
         events = apply_repeats(events, src_map)
         events = sanitise_holds(drop_inaudible(events, grid["loudness"]))
-        events = fix_jacks(events, bpm, beat0, tier)
+        events = fix_footing(events, bpm, tier)
+        events = fix_run_starts(events, tier)
         notes = to_measures(events, grid["measures"])
         # Only heads count as notes; "3" is a hold release, not something the
         # player steps on.

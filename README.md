@@ -72,10 +72,20 @@ python3 corpus.py stats   # density by meter, sanity check
 python3 corpus.py fit     # -> meter_model.json, ngram_model.json (committed)
 ```
 
+**Only official DDR packs are learned from** (`PACKS`, overridable with
+`--packs`). The community packs in this library are systematically denser than
+DDR at the same block rating — their meter 5 sits at 2.34 nps where DDR's sits
+at 1.77, and the gap holds all the way up the scale. Mixing them in taught the
+model that a given density is easier than DDR would call it, and their step
+vocabulary is written for whatever input device the author used rather than for
+a pad. The filter also keeps the generator's own output from being read back in
+as evidence. Restricting the corpus cut meter MAE from 1.09 to **0.77**, and
+within-one from 74% to **87%**.
+
 **Difficulty meters** are regressed against human-assigned ratings rather than
-invented: `nps`, `peak_nps`, `burst_nps` and `sqrt(nps)` give MAE 1.09 with 74%
-of charts within a point, across the full 1-20 scale. The `sqrt` term matters —
-a purely linear fit over-rates the bottom of the scale by nearly two points.
+invented: `nps`, `peak_nps`, `burst_nps` and `sqrt(nps)` over 5,042 DDR charts.
+The `sqrt` term matters — a purely linear fit over-rates the bottom of the
+scale by nearly two points.
 
 **Placement samples rather than minimises.** This is the important one. No cost
 function can produce natural charts by minimisation, because the cheapest
@@ -90,6 +100,44 @@ drawn from them; bad options keep vanishingly small probability.
 Current settings land at 1.07-1.13 on the harder tiers. To re-tune, sweep
 `NGRAM_WEIGHT` and the per-tier `physical` weight and watch idiom against
 double-step and crossover rates — `review.py` reports all three.
+
+## Rules that exist because of a pad
+
+Everything below Challenge is written for feet, and three of these were found
+by playing the output on a real dancepad rather than by reading it. All are
+expressed in *beats* rather than seconds where the risk is musical, and in
+seconds where the risk is how far a foot has to travel — getting that backwards
+has caused a bug in both directions.
+
+- **Runs start on the beat.** A stream that begins on the "and" gives the
+  player nothing to sync the first step against; the pulse only appears one
+  note in, by which point the wrong foot is leading. `onbeat_bias` breaks
+  selection ties toward the beat, and `align_runs` pulls a run's start back
+  onto one.
+- **No leg switch inside a run** (`DOUBLE_BEATS`). The same foot is not asked
+  again until the beat has come back around. This is refused outright, not
+  priced: sampling means even an expensive option comes up sometimes, and
+  "sometimes" inside an 8th run is a stumble.
+- **No jack below Challenge** (`JACK_BEATS`), same reasoning.
+- **Holds do not sit over fast work** (`hold_gap`). One foot is pinned, so
+  everything underneath is a single-foot run.
+
+On a keyboard none of these cost anything, which is why such charts read as
+fine on screen and hurt to actually dance.
+
+**The constraint has to be re-imposed after copying.** `place()` honours all of
+this note by note, but `apply_repeats` splices whole measures in afterwards, so
+a copied block's opening notes now follow a foot state they were never sampled
+against. `fix_footing` re-walks the finished chart and repairs what no longer
+foots; `fix_run_starts` does the same for run alignment. This is the single
+most repeated bug in this project — holds, the fade gate, jacks and footing
+have each been broken this way by a later pass.
+
+`fix_footing` must keep many foot states alive rather than commit to the
+cheapest at each note. Whether a run is footable usually depends on which foot
+started it, which is not visible until several notes later; a greedy version
+diverged from the sampled footing and "repaired" 28% of a chart that was never
+broken, flattening panel balance from 0.76 to 0.32.
 
 ## Two constants that were measured
 
@@ -114,8 +162,8 @@ on ogg in the first place.
 - The n-gram prior is order-3 over columns, so it captures local idiom but
   has no sense of phrase or section — it cannot repeat a motif deliberately
   the way a stepartist does.
-- The corpus is whatever packs happen to be installed, including
-  auto-generated ones. Filtering or weighting by pack quality would likely
-  improve both models.
+- Challenge deliberately keeps jacks, leg switches, off-beat run starts and
+  crowded jump landings. It is the one tier that should demand them, and it is
+  the least playtested as a result.
 - Tempo octave (90 vs 180 BPM) can't be resolved from the signal alone; pass
   `--bpm-hint` when it matters.

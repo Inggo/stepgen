@@ -19,6 +19,20 @@ import numpy as np
 SONGS = "/home/inggo/itgmania/Songs"
 CACHE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "corpus.json")
 
+# Only learn from official DDR packs.
+#
+# The community packs in this library are systematically denser than DDR at
+# the same block rating -- their meter 5 sits at 2.34 nps where DDR's sits at
+# 1.77, and the gap holds all the way up. Mixing them in taught the meter
+# model that a given density is easier than DDR would call it, so generated
+# charts came out under-rated against the ratings the player actually knows.
+# Their step vocabulary is also written for whatever input device the author
+# used; DDR's is written for a pad.
+#
+# This also excludes the generator's own output, which would otherwise be
+# read back in as if it were evidence.
+PACKS = r"DDR"
+
 # Mirror map: left/right swap. Doubles the data and, more importantly, makes
 # a staircase the same object regardless of which side it starts on.
 MIRROR = {0: 3, 1: 1, 2: 2, 3: 0}
@@ -151,14 +165,23 @@ def ngrams(events, order=3):
     return out
 
 
-def scan(root, out_path):
+def scan(root, out_path, packs=PACKS):
     rows, grams = [], Counter()
-    files = []
+    keep = re.compile(packs) if packs else None
+    files, excluded = [], set()
     for dirpath, _, names in os.walk(root):
         for nm in names:
-            if nm.lower().endswith((".sm", ".ssc")):
-                files.append(os.path.join(dirpath, nm))
+            if not nm.lower().endswith((".sm", ".ssc")):
+                continue
+            path = os.path.join(dirpath, nm)
+            pack = os.path.relpath(path, root).split(os.sep)[0]
+            if keep and not keep.search(pack):
+                excluded.add(pack)
+                continue
+            files.append(path)
     print(f"{len(files)} stepfiles under {root}")
+    if excluded:
+        print(f"  excluded packs: {', '.join(sorted(excluded))}")
 
     seen = set()
     skipped = 0
@@ -349,9 +372,12 @@ if __name__ == "__main__":
     ap.add_argument("cmd", choices=["scan", "stats", "fit"])
     ap.add_argument("--root", default=SONGS)
     ap.add_argument("--out", default=CACHE)
+    ap.add_argument("--packs", default=PACKS,
+                    help="regex a pack name must match to be learned from; "
+                         "empty string scans everything")
     a = ap.parse_args()
     if a.cmd == "scan":
-        scan(a.root, a.out)
+        scan(a.root, a.out, a.packs)
     elif a.cmd == "fit":
         save_meter_model()
         save_ngram_model()

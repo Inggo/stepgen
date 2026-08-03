@@ -58,6 +58,13 @@ of the generator, so a bug in `chart.py` cannot hide from it. Check:
 - `dbl%` and `cross%` in low single digits
 - `bal` above ~0.7 — panel usage across L/D/U/R. A low value means the search
   has collapsed onto a subset of the arrows, which has happened before.
+- `fast`, `run@8th` and `tight` at **zero** on everything below Challenge.
+  These are the pad-playability rules — a leg switch inside a stream, a run
+  starting off-beat, and a step crowding a jump landing. Challenge keeps all
+  three on purpose. A non-zero value below it means a post-processing pass
+  broke something `place()` had enforced.
+- `hold-gap` — the fastest gap between notes while a foot is pinned by a hold.
+  Below ~350ms on Medium or lower is a hold the player cannot cover.
 - `idiom` near **1.2** — cross-entropy against a model trained on hand-made
   charts. *Lower is not better.* Human charts sit at 1.219; scoring well below
   that means the chart is more predictable than anything a person would write,
@@ -108,6 +115,12 @@ python3 corpus.py scan && python3 corpus.py fit
 Re-run after the user installs new packs. Difficulty meters come from a
 regression against human ratings on the full 1-20 scale — never hand-write a
 meter formula, it was badly wrong before this existed.
+
+Only packs matching `corpus.PACKS` (default `DDR`) are learned from. Community
+packs rate the same density one to two blocks easier and are written for
+whatever input device their author used; including them made generated charts
+under-rated and less pad-friendly. Do not widen this to "more data" without
+re-checking `corpus.py stats` per pack group first.
 
 Placement **samples** from a distribution rather than minimising a cost. Do not
 "optimise" it back into an argmax: the cheapest arrow sequence is always the
