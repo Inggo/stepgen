@@ -18,9 +18,10 @@ def click(freq, dur=0.045, amp=0.5):
 
 def build(path, bpm, beat0, start, length, out):
     raw = subprocess.run(
-        ["ffmpeg", "-v", "error", "-ss", str(start), "-t", str(length),
-         "-i", path, "-f", "f32le", "-ac", "1", "-ar", str(SR), "-"],
-        capture_output=True, check=True).stdout
+        ["ffmpeg", "-nostdin", "-v", "error", "-ss", str(start),
+         "-t", str(length), "-i", path,
+         "-f", "f32le", "-ac", "1", "-ar", str(SR), "-"],
+        capture_output=True, check=True, stdin=subprocess.DEVNULL).stdout
     y = np.frombuffer(raw, dtype=np.float32).astype(np.float64)
     y *= 0.7 / (np.abs(y).max() + 1e-9)
 
@@ -43,7 +44,7 @@ def build(path, bpm, beat0, start, length, out):
 
     y = np.clip(y, -1.0, 1.0)
     subprocess.run(
-        ["ffmpeg", "-v", "error", "-y", "-f", "f32le", "-ac", "1",
+        ["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "f32le", "-ac", "1",
          "-ar", str(SR), "-i", "-", out],
         input=y.astype(np.float32).tobytes(), check=True)
     print(f"  wrote {out}  ({bpm} BPM, downbeat every {4*period:.3f}s)")

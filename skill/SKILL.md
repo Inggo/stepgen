@@ -10,7 +10,10 @@ the signal, not guessed; note placement uses a foot-position model so the
 charts alternate feet instead of scattering arrows randomly.
 
 Code lives in `/home/inggo/itgmania/stepgen`. Run everything from that
-directory — the modules import each other by bare name.
+directory, or give a full path — Python puts the script's own directory on the
+import path, so any working directory works. Just make sure the path you pass
+resolves: from inside `stepgen/` it is `python3 sections.py`, not
+`python3 stepgen/sections.py`.
 
 ## Building a song
 
@@ -129,6 +132,13 @@ scripts above after touching the analysis code.
 
 **Mines are deliberately not implemented — the user does not want them. Do
 not add them or propose them.**
+
+Density follows a per-section intensity score that is mostly loudness, so the
+loudest section is treated as the peak. That is not always the chorus — a
+ballad that strips back, a loud bridge, or a flat compressed master will all
+rank wrongly. The fix, when it happens, is to lean harder on how many times a
+section recurs rather than how loud it is. Ask the user rather than assuming
+the ranking is right.
 
 No pattern vocabulary — the placement search minimises awkwardness, which
 yields comfortable but characterless charts; staircases and box steps would

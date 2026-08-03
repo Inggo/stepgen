@@ -110,7 +110,7 @@ def download(url, workdir, want_video=True):
                 "--merge-output-format", "mp4"]
     else:
         cmd += ["-f", "ba/b"]
-    subprocess.run(cmd + [url], check=True)
+    subprocess.run(cmd + [url], check=True, stdin=subprocess.DEVNULL)
 
     media = [f for f in glob.glob(os.path.join(workdir, "*"))
              if not f.endswith(".png")]
@@ -142,7 +142,7 @@ def clear_cache(pack, song):
 
 def build(audio_src, outdir, title, artist, *, bpm_hint=None, video_src=None,
           art_src=None, titletranslit="", artisttranslit="", credit="stepgen",
-          lead_in=1.2, tail=2.0, cut=None, quiet=False):
+          lead_in=1.2, tail=2.0, cut=None, sections=None, quiet=False):
     os.makedirs(outdir, exist_ok=True)
     log = (lambda *a: None) if quiet else print
 
@@ -175,7 +175,7 @@ def build(audio_src, outdir, title, artist, *, bpm_hint=None, video_src=None,
     # -vn is essential, not tidiness: when the source is a video file, ffmpeg
     # will happily map its video stream into the Ogg container and re-encode
     # it to Theora, which takes many minutes and bloats the file.
-    cmd = ["ffmpeg", "-v", "error", "-y", "-i", audio_src, "-vn",
+    cmd = ["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", audio_src, "-vn",
            "-ss", f"{head:.6f}", "-t", f"{dur:.6f}"]
     if fade_at is not None:
         cmd += ["-af", f"afade=t=out:st={fade_at:.4f}:d={CUT_FADE:.4f}"]
@@ -198,7 +198,9 @@ def build(audio_src, outdir, title, artist, *, bpm_hint=None, video_src=None,
     env = onset_envelope(yt)
     onsets, _ = pick_onsets(env)
     sustains = holds.find(yt, onsets, env, bpm, beat0)
-    grid, charts = chart.generate(yt, bpm, beat0, chart_dur, sustains=sustains)
+    grid, charts = chart.generate(yt, bpm, beat0, chart_dur,
+                                  sustains=sustains, sections=sections,
+                                  head=head)
 
     samplestart = beat0 + int(grid["measures"] * 0.35) * 4 * period
     ssc = SSC_HEADER.format(
@@ -208,6 +210,14 @@ def build(audio_src, outdir, title, artist, *, bpm_hint=None, video_src=None,
         jacket=art.get("jacket", ""), offset=r["offset"],
         samplestart=samplestart, samplelength=30.0, bpm=bpm,
         bgchanges=bgchanges)
+    # Seconds trimmed off the front. Recorded so section times can be given
+    # on the source timeline -- what you read off YouTube -- rather than the
+    # shipped file's, which starts partway in.
+    ssc += f"// stepgen-head: {head:.3f}\n"
+    if grid.get("sections_spec"):
+        # Kept in the file so --rechart does not silently lose it, and stored
+        # resolved to times so it cannot drift if boundary detection changes.
+        ssc += f"// stepgen-sections: {grid['sections_spec']}\n"
     for tier, notes, _ in charts:
         ssc += CHART_BLOCK.format(name=tier.name, meter=tier.meter,
                                   credit=credit, notes=notes)
@@ -232,7 +242,7 @@ def build(audio_src, outdir, title, artist, *, bpm_hint=None, video_src=None,
     return charts
 
 
-def rechart(outdir, quiet=False):
+def rechart(outdir, sections=None, quiet=False):
     """Regenerate only the charts, reusing everything already in the folder.
 
     Skips the download, transcode, artwork and video re-encode -- all of
@@ -254,6 +264,16 @@ def rechart(outdir, quiet=False):
     header = txt.split("#NOTEDATA:;")[0]
     header = header.rsplit("//---------------", 1)[0].rstrip() + "\n"
 
+    # Carry forward section labels unless new ones are supplied.
+    kept = re.search(r"^// stepgen-sections: (.*)$", txt, re.M)
+    if sections:
+        header = re.sub(r"^// stepgen-sections: .*$", "", header,
+                        flags=re.M).rstrip() + "\n"
+    elif kept:
+        sections = kept.group(1).strip()
+    hm = re.search(r"^// stepgen-head: ([\d.]+)$", txt, re.M)
+    head = float(hm.group(1)) if hm else 0.0
+
     # Measure count from the existing chart, so a --cut survives the rebuild.
     body = txt.split("#NOTES:")[1].split(";")[0]
     measures = len([m for m in body.split(",") if m.strip()])
@@ -265,9 +285,12 @@ def rechart(outdir, quiet=False):
     sustains = holds.find(y, onsets, env, bpm, beat0)
     grid, charts = chart.generate(y, bpm, beat0,
                                   beat0 + measures * 4 * period,
-                                  sustains=sustains)
+                                  sustains=sustains, sections=sections,
+                                  head=head)
 
     out = header
+    if grid.get("sections_spec"):
+        out += f"// stepgen-sections: {grid['sections_spec']}\n"
     credit = (re.search(r"#CREDIT:([^;]*);", txt) or [None, "stepgen"])[1]
     for tier, notes, _ in charts:
         out += CHART_BLOCK.format(name=tier.name, meter=tier.meter,
@@ -302,10 +325,20 @@ def main():
     ap.add_argument("--title", required=True)
     ap.add_argument("--artist", default="")
     ap.add_argument("--pack", required=True)
-    ap.add_argument("--titletranslit", default="")
-    ap.add_argument("--artisttranslit", default="")
+    ap.add_argument("--titletranslit", "--titletrans", "--titletl",
+                    dest="titletranslit", default="",
+                    help="romanised title, used by ITGMania for sorting and "
+                         "searching when #TITLE is not Latin script")
+    ap.add_argument("--artisttranslit", "--artisttrans", "--artisttl",
+                    dest="artisttranslit", default="",
+                    help="romanised artist, same purpose")
     ap.add_argument("--bpm-hint", type=float, default=None,
                     help="rough BPM; helps the tempo search pick the right octave")
+    ap.add_argument("--sections", default=None,
+                    help='optional section starts and roles, e.g. '
+                         '"0:00=chorus, 0:14=verse, 0:42=prechorus". Use '
+                         'sections.py to get a template. Whole seconds are '
+                         'enough; starts snap to the nearest measure')
     ap.add_argument("--cut", default=None,
                     help="end the song early, e.g. 2:22 or 142. Snapped to a "
                          "measure boundary and faded out")
@@ -321,7 +354,7 @@ def main():
     print(f"{args.title} -> {outdir}")
 
     if args.rechart:
-        rechart(outdir)
+        rechart(outdir, sections=args.sections)
         print("  done. Restart ITGMania to pick it up.")
         return
     if not (args.url or args.audio):
@@ -342,6 +375,7 @@ def main():
         build(audio, outdir, args.title, args.artist, bpm_hint=args.bpm_hint,
               video_src=video, art_src=art,
               cut=parse_time(args.cut) if args.cut else None,
+              sections=args.sections,
               titletranslit=args.titletranslit,
               artisttranslit=args.artisttranslit)
     finally:

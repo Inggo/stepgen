@@ -52,7 +52,8 @@ LEFT, RIGHT = 0, 1
 
 class Difficulty:
     def __init__(self, name, meter, step_rows, nps, jumps, jump_gap, crossovers,
-                 holds=0.0, hold_rate=0.03, physical=0.25):
+                 holds=0.0, hold_rate=0.03, physical=0.25, jump_rest=1.0,
+                 jump_rest_secs=0.0):
         self.name = name          # StepMania difficulty slot
         self.meter = meter        # displayed block rating
         self.step_rows = step_rows  # grid divisor: 12=4ths, 6=8ths, 3=16ths
@@ -68,16 +69,30 @@ class Difficulty:
         # sampling. Easy charts should be predictable, so they lean on the
         # physical model; harder charts can afford the variety.
         self.physical = physical
+        # Clear space required after a jump, as the larger of a beat count
+        # and an absolute time. You land on two feet, so the next note always
+        # means moving a foot to a panel neither is on.
+        #
+        # Both are needed. A foot takes roughly fixed wall-clock time to move,
+        # so a beats-only rule means "half a beat" is a comfortable 333ms at
+        # 90 BPM and an impossible 152ms at 198 BPM -- the same setting reads
+        # as fine on one song and dangerous on another. A seconds-only rule
+        # loses the musical spacing that makes the lower tiers readable.
+        self.jump_rest = jump_rest
+        self.jump_rest_secs = jump_rest_secs
 
 
 TIERS = [
-    Difficulty("Beginner",  1, 12, 1.2, 0.000, 0.0, np.inf, 0.0, 0.000, 1.10),
+    Difficulty("Beginner",  1, 12, 1.2, 0.000, 0.0, np.inf, 0.0, 0.000, 1.10, 2.0, 0.00),
     # Easy needs 8ths: at slower tempos a 4ths-only chart hits the same
     # density ceiling as Beginner and the two become indistinguishable.
-    Difficulty("Easy",      3,  6, 2.0, 0.000, 0.0, np.inf, 2.0, 0.020, 0.80),
-    Difficulty("Medium",    5,  6, 3.4, 0.015, 2.4, np.inf, 3.0, 0.030, 0.50),
-    Difficulty("Hard",      8,  6, 5.2, 0.035, 1.6, 14.0,   4.0, 0.040, 0.30),
-    Difficulty("Challenge", 11, 3, 8.0, 0.060, 1.0,  7.0,   6.0, 0.050, 0.25),
+    Difficulty("Easy",      3,  6, 2.0, 0.000, 0.0, np.inf, 2.0, 0.020, 0.80, 2.0, 0.00),
+    Difficulty("Medium",    5,  6, 3.4, 0.015, 2.4, np.inf, 3.0, 0.030, 0.50, 1.0, 0.00),
+    # Hard is where the absolute floor does the work: 300ms lets a jump into
+    # an 8th through at 90 BPM, where there is time for it, and blocks the
+    # same pattern at 138 and above, where there is not.
+    Difficulty("Hard",      8,  6, 5.2, 0.035, 1.6, 14.0,   4.0, 0.040, 0.30, 0.4, 0.30),
+    Difficulty("Challenge", 11, 3, 8.0, 0.060, 1.0,  7.0,   6.0, 0.050, 0.25, 0.0, 0.15),
 ]
 
 
@@ -140,15 +155,24 @@ def activity(grid, window_measures=2):
     return np.clip((smooth - lo) / (hi - lo + 1e-9), 0.0, 1.0)
 
 
-def select(grid, tier, act):
+def select(grid, tier, act, section_mult=None):
     """Choose which rows get a note, measure by measure."""
     measures, period = grid["measures"], grid["period"]
     sal = grid["salience"]
     measure_seconds = 4 * period
 
     # A measure's budget scales with local activity, floored so quiet
-    # sections still get a sparse pulse rather than nothing.
-    budget = (0.45 + 0.55 * act) * tier.nps * measure_seconds
+    # sections still get a sparse pulse rather than nothing, then scaled by
+    # how intense its section is overall.
+    #
+    # Local activity alone measures attack density, which is close to
+    # uncorrelated with how intense a passage feels (+0.13 against loudness
+    # on Bubblin'). A chorus built from sustained sound scores *lower* than
+    # the verse before it and ends up with half the notes, which is backwards
+    # from how charts are written.
+    budget = (0.60 + 0.40 * act) * tier.nps * measure_seconds
+    if section_mult is not None:
+        budget = budget * section_mult
 
     loud = grid["loudness"]
     audible = np.where(loud > AUDIBLE_DB)[0]
@@ -314,6 +338,7 @@ def place(rows, times, grid, tier, sustains=(), bounds=(), beam=24, seed=0):
     # global optimum -- and it is a chart with no up or down arrows in it.
     lf, rf, last, recent, pin, until = 0, 3, None, (), None, -1
     path = []
+    rest_until = -1e9
 
     for i, r in enumerate(rows):
         gap = times[r] - times[rows[i - 1]] if i else 1.0
@@ -324,6 +349,12 @@ def place(rows, times, grid, tier, sustains=(), bounds=(), beam=24, seed=0):
         if pin is not None and r > until:
             pin, until = None, -1
 
+        # Clear the landing after a jump. Dropping the note is right rather
+        # than moving it: the alternative is a lunge off a two-foot landing.
+        if times[r] < rest_until and r not in jump_rows:
+            path.append(((), None))
+            continue
+
         if r in jump_rows and pin is None:
             pairs = [(a, b) for a in range(4) for b in range(a + 1, 4)
                      if not is_crossover(a, b)]
@@ -332,6 +363,8 @@ def place(rows, times, grid, tier, sustains=(), bounds=(), beam=24, seed=0):
             a, b = pairs[_sample(rng, logits)]
             lf, rf, last = a, b, None
             recent = (recent + (a, b))[-4:]
+            rest_until = times[r] + max(tier.jump_rest * grid["period"],
+                                        tier.jump_rest_secs)
             path.append(((a, b), None))
             continue
 
@@ -488,18 +521,29 @@ def measure_chart(notes, bpm, beat0):
     return corpus.features(events, 0)
 
 
-def generate(y, bpm, beat0, duration, sustains=(), seed=0):  # noqa: C901
+def generate(y, bpm, beat0, duration, sustains=(), sections=None, head=0.0,
+             seed=0):  # noqa: C901
     """Build every difficulty for one song."""
     grid = build_grid(y, bpm, beat0, duration)
     act = activity(grid)
     src_map, _ = structure.analyse(y, bpm, beat0, grid["measures"])
+    loud_per_measure = grid["loudness"].reshape(
+        grid["measures"], ROWS_PER_MEASURE).max(axis=1)
+    if sections:
+        sections = structure.resolve(sections, y, bpm, beat0,
+                                     grid["measures"], head)
+        section_mult, section_list = structure.explicit(
+            sections, bpm, beat0, grid["measures"], head)
+    else:
+        section_mult, section_list = structure.sections(
+            y, bpm, beat0, grid["measures"], loud_per_measure, act)
     bounds = set()
     for start, source, length in structure.spans(src_map):
         for m in (start, start + length, source, source + length):
             bounds.add(m * ROWS_PER_MEASURE)
     charts = []
     for tier in TIERS:
-        rows = select(grid, tier, act)
+        rows = select(grid, tier, act, section_mult)
         path = place(rows, grid["times"], grid, tier,
                      sustains=sustains, bounds=bounds, seed=seed)
         assert len(path) == len(rows), f"{tier.name}: {len(path)} != {len(rows)}"
@@ -530,4 +574,6 @@ def generate(y, bpm, beat0, duration, sustains=(), seed=0):  # noqa: C901
     for i in range(1, len(charts)):
         prev, cur = charts[i - 1][0], charts[i][0]
         cur.meter = max(cur.meter, prev.meter + 1)
+    grid["sections"] = section_list
+    grid["sections_spec"] = sections          # resolved to times, if given
     return grid, charts

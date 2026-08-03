@@ -22,9 +22,14 @@ FRAME_OFFSET = 0.926 * NFFT / SR
 
 
 def decode(path):
-    cmd = ["ffmpeg", "-v", "error", "-i", path,
+    # -nostdin and DEVNULL are both required, not belt-and-braces. ffmpeg
+    # reads stdin for interactive keypresses; inheriting a live terminal lets
+    # it consume input or take SIGTTIN and stop dead, which looks exactly
+    # like a hang. It never reproduces under a harness that redirects stdin.
+    cmd = ["ffmpeg", "-nostdin", "-v", "error", "-i", path,
            "-f", "f32le", "-ac", "1", "-ar", str(SR), "-"]
-    raw = subprocess.run(cmd, capture_output=True, check=True).stdout
+    raw = subprocess.run(cmd, capture_output=True, check=True,
+                         stdin=subprocess.DEVNULL).stdout
     return np.frombuffer(raw, dtype=np.float32).astype(np.float64)
 
 

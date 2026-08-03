@@ -10,6 +10,7 @@ Phrases are compared on chroma (pitch-class energy), which tracks the
 harmony and melody while ignoring timbre and mix changes.
 """
 import numpy as np
+from scipy.ndimage import uniform_filter1d
 from analyze import decode, SR
 
 NFFT = 4096
@@ -127,6 +128,217 @@ def repeats(feats, window=4, z=2.0, min_gap=4, floor=0.40):
         else:
             i += 1
     return src
+
+
+# Density multiplier per named section role. A pre-chorus deliberately sits
+# under the chorus: acoustically it is often just as loud and busy, and no
+# amount of signal analysis recovers the fact that its job is to build
+# tension rather than release it.
+ROLE_DENSITY = {
+    "intro": 0.70,
+    "verse": 0.90,
+    "prechorus": 1.00, "pre": 1.00,
+    "build": 1.05,
+    "chorus": 1.30, "hook": 1.30, "drop": 1.30,
+    "bridge": 0.95,
+    "solo": 1.15, "instrumental": 1.10,
+    "break": 0.65, "breakdown": 0.65, "quiet": 0.65,
+    "outro": 0.70,
+}
+
+
+def parse_time(s):
+    """'1:23' -> 83.0, '83' -> 83.0"""
+    parts = str(s).strip().split(":")
+    return sum(float(p) * 60 ** i for i, p in enumerate(reversed(parts)))
+
+
+def parse_sections(spec):
+    """'0:00=intro,0:14=chorus' -> [(seconds, role), ...]"""
+    out = []
+    for item in spec.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        if "=" not in item:
+            raise SystemExit(f"section {item!r} needs a role, e.g. 1:23=chorus")
+        t, role = item.split("=", 1)
+        role = role.strip().lower().replace("-", "").replace(" ", "")
+        if role not in ROLE_DENSITY:
+            raise SystemExit(f"unknown role {role!r}; known: "
+                             + ", ".join(sorted(set(ROLE_DENSITY))))
+        out.append((parse_time(t), role))
+    return sorted(out)
+
+
+def _role(s):
+    r = s.strip().lower().replace("-", "").replace(" ", "")
+    if r not in ROLE_DENSITY:
+        raise SystemExit(f"unknown role {r!r}; known: "
+                         + ", ".join(sorted(set(ROLE_DENSITY))))
+    return r
+
+
+def resolve(spec, y, bpm, beat0, measures, head=0.0):
+    """Expand a bare role list into an explicit timed spec.
+
+    'chorus, verse, verse' matches roles positionally against the detected
+    boundaries, which is far less to type. It is resolved to times straight
+    away and stored in that form: a positional list silently means something
+    different if boundary detection ever changes, and a chart that quietly
+    remaps its own sections is worse than one that never had labels.
+    """
+    if "=" in spec:
+        return spec
+    roles = [_role(r) for r in spec.split(",") if r.strip()]
+    feats = measure_features(y, bpm, beat0, measures)
+    spans_ = list(zip(boundaries(feats)[:-1], boundaries(feats)[1:]))
+    period = 60.0 / bpm
+    starts = [beat0 + a * 4 * period + head for a, _ in spans_]
+
+    if len(roles) != len(spans_):
+        listing = "  ".join(f"{i}:{int(t)//60}:{int(t)%60:02d}"
+                            for i, t in enumerate(starts))
+        raise SystemExit(
+            f"got {len(roles)} roles but {len(spans_)} sections were "
+            f"detected.\n  sections start at: {listing}\n"
+            f"  run sections.py to see them, or give explicit times "
+            f"(1:23=chorus)")
+
+    return ", ".join(f"{int(t)//60}:{int(t)%60:02d}={r}"
+                     for t, r in zip(starts, roles))
+
+
+def explicit(spec, bpm, beat0, measures, head=0.0):
+    """Density multipliers from user-supplied section starts.
+
+    Times are on the *source* timeline -- what the user reads off YouTube --
+    so `head`, the silence trimmed from the front, is subtracted here. Times
+    then snap to the nearest measure, which is why seconds are precise
+    enough: a measure runs well over a second.
+    """
+    marks = parse_sections(spec) if isinstance(spec, str) else sorted(spec)
+    period = 60.0 / bpm
+    starts = [max(0, min(measures - 1,
+                         int(round((t - head - beat0) / (4 * period)))))
+              for t, _ in marks]
+
+    mult = np.ones(measures)
+    out = []
+    for i, (start, (t, role)) in enumerate(zip(starts, marks)):
+        end = starts[i + 1] if i + 1 < len(starts) else measures
+        if end <= start:
+            continue
+        m = ROLE_DENSITY[role]
+        mult[start:end] = m
+        out.append({"start": start, "end": end, "score": m, "mult": m,
+                    "repeat": 0.0, "role": role})
+    return mult, out
+
+
+def _checkerboard(k):
+    """Gaussian-tapered checkerboard kernel for novelty detection."""
+    g = np.exp(-0.5 * (np.arange(-k, k) / (k / 2.0)) ** 2)
+    K = np.outer(g, g)
+    sign = np.ones((2 * k, 2 * k))
+    sign[:k, k:] = sign[k:, :k] = -1.0
+    return K * sign
+
+
+def boundaries(feats, kernel=8, snap=4, min_len=8):
+    """Section boundaries, as measure indices.
+
+    Novelty peaks where the music before a point stops resembling the music
+    after it. Boundaries are snapped to a multiple of `snap` measures because
+    sections in this kind of music start on phrase boundaries, and an
+    off-by-one-bar section start makes the density change land in the wrong
+    place audibly.
+    """
+    n = len(feats)
+    if n < kernel * 2 + 2:
+        return [0, n]
+    S = feats @ feats.T
+    K = _checkerboard(kernel)
+    nov = np.zeros(n)
+    for i in range(kernel, n - kernel):
+        nov[i] = (S[i - kernel:i + kernel, i - kernel:i + kernel] * K).sum()
+    nov = np.maximum(nov - uniform_filter1d(nov, size=4 * kernel), 0)
+
+    order = np.argsort(nov)[::-1]
+    picked = [0, n]
+    for i in order:
+        if nov[i] <= 0:
+            break
+        b = int(round(i / snap) * snap)
+        if b <= 0 or b >= n:
+            continue
+        if all(abs(b - p) >= min_len for p in picked):
+            picked.append(b)
+    return sorted(picked)
+
+
+def sections(y, bpm, beat0, measures, loudness, activity,
+             low=0.72, high=1.30):
+    """Split the song into sections and score each one's intensity.
+
+    Returns (per-measure density multiplier, list of sections).
+
+    Note density should follow how intense a section *feels*, which is not
+    the same as how many attacks it contains -- a chorus is often a wall of
+    sustained sound with fewer onsets than the verse that precedes it.
+    Ranking whole sections, rather than reacting measure to measure, is also
+    what gives a chart contour instead of a jittery density curve.
+
+    Known limitation: this ranks intensity, not chorus-ness, and the loudest
+    section is not always the chorus. It will misread a ballad whose chorus
+    strips back, a song with a loud bridge, or a heavily compressed master
+    where every section sits within a decibel of the rest. The stronger
+    chorus signal is structural and barely used here -- how many times a
+    section's material *recurs* (a chorus returns three or more times, a
+    bridge once). Raising `repeat`'s weight, and measuring it as a recurrence
+    count rather than a fraction of bars, is the first thing to try if a song
+    comes out ranked wrongly.
+    """
+    feats = measure_features(y, bpm, beat0, measures)
+    bnds = boundaries(feats)
+
+    def norm(v):
+        lo, hi = np.percentile(v, 10), np.percentile(v, 90)
+        return np.clip((v - lo) / (hi - lo + 1e-9), 0.0, 1.0)
+
+    nl, na = norm(np.asarray(loudness)), norm(np.asarray(activity))
+
+    # Recurrence, counted symmetrically: how many sections share this one's
+    # material, itself included. Counting "what fraction of my bars are
+    # copies of something earlier" instead gives the *first* occurrence of a
+    # chorus a score of zero, so a song that opens with its chorus penalises
+    # exactly the section it should rank highest.
+    spans_ = [(a, b) for a, b in zip(bnds[:-1], bnds[1:])]
+    means = np.array([feats[a:b].mean(axis=0) for a, b in spans_])
+    means /= np.linalg.norm(means, axis=1, keepdims=True) + 1e-9
+    ssim = means @ means.T
+    off = ssim[np.triu_indices(len(ssim), 1)] if len(ssim) > 1 else np.zeros(1)
+    same = max(0.45, off.mean() + 1.0 * off.std())
+    recur = (ssim > same).sum(axis=1).astype(float)
+    nr = norm(recur) if recur.max() > recur.min() else np.full(len(recur), 0.5)
+
+    out = []
+    for i, (a, b) in enumerate(spans_):
+        # Recurrence now carries as much weight as loudness. Loudness alone
+        # ranks a stripped-back chorus below the verse that precedes it;
+        # how often a section comes back does not care how loud it is.
+        score = (0.40 * nl[a:b].mean() + 0.20 * na[a:b].mean()
+                 + 0.40 * nr[i])
+        out.append({"start": a, "end": b, "score": float(score),
+                    "repeat": float(recur[i])})
+
+    scores = np.array([s["score"] for s in out])
+    rank = norm(scores) if len(scores) > 2 else np.full(len(scores), 0.5)
+    mult = np.ones(measures)
+    for s, r in zip(out, rank):
+        s["mult"] = float(low + (high - low) * r)
+        mult[s["start"]:s["end"]] = s["mult"]
+    return mult, out
 
 
 def analyse(y, bpm, beat0, measures, window=4):

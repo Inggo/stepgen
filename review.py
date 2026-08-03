@@ -143,6 +143,18 @@ def audit(bpm, offset, diff, meter, measures):
     # hand-made charts. Lower means more idiomatic. Panel balance can look
     # perfect while the sequence is still nothing a human would write, so
     # this measures the thing balance cannot see.
+    # Steps crowding a jump landing. You come off a jump on two feet, so the
+    # next note always means lunging a foot somewhere neither is standing --
+    # the thing most likely to hurt someone on a lower difficulty.
+    # Measured in milliseconds, not beats: the risk is how long a foot has to
+    # move, which does not change with tempo. A beats-based threshold calls
+    # the same pattern safe at 90 BPM and dangerous at 198.
+    tight = 0
+    for k in range(1, len(events)):
+        if len(events[k - 1][1]) > 1 and events[k][0] - events[k - 1][0] < 0.30:
+            tight += 1
+    njumps = sum(1 for _, p in events if len(p) > 1)
+
     idiom = None
     try:
         import corpus
@@ -169,6 +181,7 @@ def audit(bpm, offset, diff, meter, measures):
         "dbl_pct": 100.0 * best_d / max(1, len(singles)),
         "cross_pct": 100.0 * best_x / max(1, len(singles)),
         "panels": panel_use, "balance": balance, "idiom": idiom,
+        "tight_jumps": tight, "njumps": njumps,
         "quant": quant, "problems": problems,
     }
 
@@ -179,7 +192,7 @@ def main(path):
     print(f"    {bpm} BPM, #OFFSET:{offset}")
     print(f"    {'chart':<10} {'mtr':>3} {'notes':>6} {'jump':>5} {'hold':>5} "
           f"{'nps':>5} {'peak':>5} {'jack%':>6} {'dbl%':>6} "
-          f"{'cross%':>7} {'L/D/U/R %':>22} {'bal':>5} {'idiom':>6}")
+          f"{'cross%':>7} {'tight':>6} {'bal':>5} {'idiom':>6}")
     allprobs = []
     for diff, meter, measures in charts:
         a = audit(bpm, offset, diff, meter, measures)
@@ -187,8 +200,10 @@ def main(path):
         if not a["notes"]:
             print(f"    {diff:<10} {meter:>3}  (empty)")
             continue
-        pu = "/".join(f"{v:4.1f}" for v in a["panels"])
+        pu = f"{a['tight_jumps']}/{a['njumps']}"
         flag = "  <-- unbalanced" if a["balance"] < 0.45 else ""
+        if a["tight_jumps"]:
+            flag += f"  <-- {a['tight_jumps']} steps crowd a jump landing"
         idiom = f"{a['idiom']:6.3f}" if a["idiom"] is not None else "     -"
         print(f"    {diff:<10} {meter:>3} {a['notes']:>6} {a['jumps']:>5} "
               f"{a['holds']:>5} "

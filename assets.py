@@ -63,11 +63,11 @@ def video(src, outdir, head, dur, height=720, fps=30, crf=28, name="bg.mp4"):
     """
     dest = os.path.join(outdir, name)
     subprocess.run([
-        "ffmpeg", "-v", "error", "-y", "-i", src,
+        "ffmpeg", "-nostdin", "-v", "error", "-y", "-i", src,
         "-ss", f"{head:.6f}", "-t", f"{dur:.6f}",
         "-an",
         "-vf", f"scale=-2:'min({height},ih)':flags=bicubic,fps={fps}",
         "-c:v", "libx264", "-preset", "veryfast", "-crf", str(crf),
         "-pix_fmt", "yuv420p", "-movflags", "+faststart",
-        dest], check=True)
+        dest], check=True, stdin=subprocess.DEVNULL)
     return name
