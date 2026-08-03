@@ -31,7 +31,16 @@ python3 stepgen.py --audio path/to/song.flac \
     --titletranslit "Romanised Title" --artisttranslit "Romanised Artist"
 ```
 
-Useful flags: `--bpm-hint N` (see below), `--no-video`, `--songs-root DIR`.
+Useful flags: `--bpm-hint N` (see below), `--novideo`, `--cut 2:22`,
+`--songs-root DIR`.
+
+After changing charting logic, regenerate charts without redoing any of the
+expensive work — seconds rather than minutes, and the existing timing,
+artwork and video are reused untouched:
+
+```bash
+python3 stepgen.py --rechart --title "Song" --pack "My Pack"
+```
 
 ## Always verify the result
 

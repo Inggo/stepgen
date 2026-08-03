@@ -232,16 +232,75 @@ def build(audio_src, outdir, title, artist, *, bpm_hint=None, video_src=None,
     return charts
 
 
+def rechart(outdir, quiet=False):
+    """Regenerate only the charts, reusing everything already in the folder.
+
+    Skips the download, transcode, artwork and video re-encode -- all of
+    which are unchanged when only the charting logic has moved. Timing comes
+    straight out of the existing .ssc, so a --bpm-hint or --cut decided
+    earlier is preserved exactly.
+    """
+    log = (lambda *a: None) if quiet else print
+    path = os.path.join(outdir, "song.ssc")
+    if not os.path.exists(path):
+        raise SystemExit(f"no song.ssc in {outdir}")
+    txt = open(path, encoding="utf-8").read().replace("\r", "")
+
+    bpm = float(re.search(r"#BPMS:0\.000=([\d.]+);", txt).group(1))
+    offset = float(re.search(r"#OFFSET:(-?[\d.]+);", txt).group(1))
+    beat0 = -offset + timing.ITG_SYNC_BIAS
+    period = 60.0 / bpm
+
+    header = txt.split("#NOTEDATA:;")[0]
+    header = header.rsplit("//---------------", 1)[0].rstrip() + "\n"
+
+    # Measure count from the existing chart, so a --cut survives the rebuild.
+    body = txt.split("#NOTES:")[1].split(";")[0]
+    measures = len([m for m in body.split(",") if m.strip()])
+
+    music = os.path.join(outdir, "song.ogg")
+    y = decode(music)
+    env = onset_envelope(y)
+    onsets, _ = pick_onsets(env)
+    sustains = holds.find(y, onsets, env, bpm, beat0)
+    grid, charts = chart.generate(y, bpm, beat0,
+                                  beat0 + measures * 4 * period,
+                                  sustains=sustains)
+
+    out = header
+    credit = (re.search(r"#CREDIT:([^;]*);", txt) or [None, "stepgen"])[1]
+    for tier, notes, _ in charts:
+        out += CHART_BLOCK.format(name=tier.name, meter=tier.meter,
+                                  credit=credit, notes=notes)
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(out)
+
+    pack = os.path.basename(os.path.dirname(outdir))
+    cleared = clear_cache(pack, os.path.basename(outdir))
+    log(f"  {bpm:.4f} BPM  #OFFSET:{offset:.4f}  {grid['measures']} measures  "
+        f"({len(sustains)} sustains)")
+    log(f"  cache entry {'cleared' if cleared else 'not present'}")
+    for tier, _, s in charts:
+        log(f"    {tier.name:<10} meter {tier.meter:>2}  "
+            f"{s['notes']:>5} notes  {s['jumps']:>4} jumps  "
+            f"{s['holds']:>3} holds  {s['nps']:.2f} nps "
+            f"(peak {s['peak_nps']:.1f})")
+    return charts
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    src = ap.add_mutually_exclusive_group(required=True)
+    src = ap.add_mutually_exclusive_group()
     src.add_argument("--url", help="YouTube URL; downloads audio, video and art")
     src.add_argument("--audio", help="local audio or video file")
+    src.add_argument("--rechart", action="store_true",
+                     help="regenerate charts only, reusing the audio, artwork "
+                          "and video already in the song folder")
     ap.add_argument("--video", help="background video (with --audio)")
     ap.add_argument("--art", help="artwork source image (with --audio)")
     ap.add_argument("--title", required=True)
-    ap.add_argument("--artist", required=True)
+    ap.add_argument("--artist", default="")
     ap.add_argument("--pack", required=True)
     ap.add_argument("--titletranslit", default="")
     ap.add_argument("--artisttranslit", default="")
@@ -260,6 +319,15 @@ def main():
     outdir = os.path.join(args.songs_root, safe_name(args.pack),
                           safe_name(args.title))
     print(f"{args.title} -> {outdir}")
+
+    if args.rechart:
+        rechart(outdir)
+        print("  done. Restart ITGMania to pick it up.")
+        return
+    if not (args.url or args.audio):
+        raise SystemExit("need one of --url, --audio or --rechart")
+    if not args.artist:
+        raise SystemExit("--artist is required when building a new song")
 
     tmp = None
     audio, video, art = args.audio, args.video, args.art

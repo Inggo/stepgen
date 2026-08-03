@@ -24,6 +24,14 @@ python3 stepgen.py --audio song.flac --video mv.mp4 --art cover.png \
     --title "Song" --artist "Artist" --pack "My Pack" --bpm-hint 138
 ```
 
+To regenerate only the charts after changing the charting logic — no
+download, transcode, artwork or video re-encode, and the timing (including
+any `--bpm-hint` or `--cut`) is read back out of the existing `.ssc`:
+
+```bash
+python3 stepgen.py --rechart --title "Song" --pack "My Pack"
+```
+
 Then always:
 
 ```bash

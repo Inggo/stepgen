@@ -194,7 +194,7 @@ def dist(a, b):
     return ((ax - bx) ** 2 + (ay - by) ** 2) ** 0.5
 
 
-def assign_holds(rows, times, sustains, tier, period, jump_rows):
+def assign_holds(rows, times, sustains, tier, period, jump_rows, bounds=()):
     """Map detected sustains onto selected rows. Returns row -> length in rows.
 
     A hold pins one foot, so the other has to carry everything underneath it.
@@ -217,6 +217,15 @@ def assign_holds(rows, times, sustains, tier, period, jump_rows):
         if abs(times[cand] - t) > period * 0.25 or cand in jump_rows:
             continue
         length = int(round(beats * 12))
+        # Never let a hold straddle a repeat boundary. apply_repeats copies
+        # whole measure ranges, so a hold reaching past the edge loses its
+        # release and gets demoted back to a plain step -- which was quietly
+        # removing most holds in the chart.
+        crossing = [b for b in bounds if cand < b < cand + length]
+        if crossing:
+            length = min(crossing) - cand
+            if length < 24:               # under two beats is not a hold
+                continue
         during = sum(1 for r in rowset if cand < r < cand + length)
         if during > tier.holds:
             continue
@@ -267,7 +276,7 @@ def _sample(rng, logits):
     return int(rng.choice(len(w), p=w / w.sum()))
 
 
-def place(rows, times, grid, tier, sustains=(), beam=24, seed=0):
+def place(rows, times, grid, tier, sustains=(), bounds=(), beam=24, seed=0):
     """Sample foot positions note by note. Returns panels and hold lengths."""
     rng = np.random.default_rng(seed)
     low, mid = grid["low"], grid["mid"]
@@ -295,7 +304,7 @@ def place(rows, times, grid, tier, sustains=(), beam=24, seed=0):
         jump_rows = set(taken)
 
     hold_at = assign_holds(rows, times, sustains, tier,
-                           grid["period"], jump_rows)
+                           grid["period"], jump_rows, bounds)
 
     # state: (lf, rf, last_foot, recent_panels) -> (cost, path)
     #
@@ -484,24 +493,34 @@ def generate(y, bpm, beat0, duration, sustains=(), seed=0):  # noqa: C901
     grid = build_grid(y, bpm, beat0, duration)
     act = activity(grid)
     src_map, _ = structure.analyse(y, bpm, beat0, grid["measures"])
+    bounds = set()
+    for start, source, length in structure.spans(src_map):
+        for m in (start, start + length, source, source + length):
+            bounds.add(m * ROWS_PER_MEASURE)
     charts = []
     for tier in TIERS:
         rows = select(grid, tier, act)
         path = place(rows, grid["times"], grid, tier,
-                     sustains=sustains, seed=seed)
+                     sustains=sustains, bounds=bounds, seed=seed)
         assert len(path) == len(rows), f"{tier.name}: {len(path)} != {len(rows)}"
         events = to_events(rows, path, grid["measures"])
         events = apply_repeats(events, src_map)
         events = sanitise_holds(drop_inaudible(events, grid["loudness"]))
         notes = to_measures(events, grid["measures"])
-        counts = np.array([len(cols) for cols in events.values()])
+        # Only heads count as notes; "3" is a hold release, not something the
+        # player steps on.
+        counts = np.array([sum(1 for ch in cols.values() if ch in "12")
+                           for cols in events.values()])
 
         feats = measure_chart(notes, bpm, beat0)
         tier.meter = corpus.predict_meter(feats) if feats else 1
 
         stats = {"notes": int(counts.sum()),
                  "jumps": int((counts > 1).sum()),
-                 "holds": sum(1 for _, h in path if h),
+                 # Count what survived to the file, not what was assigned:
+                 # sanitise_holds can demote a hold back to a plain step.
+                 "holds": sum(1 for cols in events.values()
+                              for ch in cols.values() if ch == "2"),
                  "nps": feats["nps"] if feats else 0.0,
                  "peak_nps": feats["peak_nps"] if feats else 0.0}
         charts.append((tier, notes, stats))
