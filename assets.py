@@ -58,6 +58,11 @@ import json, re
 # clipping: several source masters measure above 0 dBTP as delivered.
 TARGET_LUFS = -7.0
 TARGET_TP = -1.0
+# Ceiling the limiter aims at, below TARGET_TP on purpose: Vorbis does not
+# decode back to the samples it was given, and near a ceiling that difference
+# goes upward. Measured at +0.39 to +1.05 dB across this library, so a file
+# limited to -1.0 ships at -0.6 or worse. -2.0 lands everything under -0.4.
+LIMIT_TP = -2.0
 
 
 def measure_loudness(src, pre_args=(), filters=()):
@@ -84,22 +89,27 @@ def measure_loudness(src, pre_args=(), filters=()):
         return None
 
 
-def loudnorm_filter(stats):
-    """Pass two: apply the measured correction.
+def normalize_filter(stats):
+    """Pass two: one gain for the whole song, then a true-peak limiter.
 
-    linear=true means a single gain rather than dynamic compression, so the
-    music's own dynamics survive untouched. ffmpeg falls back to dynamic mode
-    on its own if the gain needed would breach the true-peak ceiling.
+    loudnorm's linear=true looks like the transparent option and is the
+    opposite. Its gain is capped so the output peak clears TP, so a song whose
+    peak already exceeds the ceiling gets turned *down* however quiet it is --
+    which is why the loudest-peaking songs in this library ended up 4 dB below
+    the target while others sat on it. The loudness target has to win, and the
+    peaks have to be dealt with separately.
+
+    A limiter touches only the samples that would clip, where loudnorm's
+    dynamic mode rides gain across the whole track. Measured across this
+    library the loudness range moves by 0.0-0.9 dB on most songs; only the
+    genuinely dynamic ones (a 14 dB crest factor against the usual 7) pay
+    more, and those cannot be brought to library level any other way.
     """
+    limiter = f"alimiter=limit={LIMIT_TP}dB:level=disabled"
     if not stats:
-        return f"loudnorm=I={TARGET_LUFS}:TP={TARGET_TP}"
-    return (f"loudnorm=I={TARGET_LUFS}:TP={TARGET_TP}:LRA=11"
-            f":measured_I={stats['input_i']}"
-            f":measured_TP={stats['input_tp']}"
-            f":measured_LRA={stats['input_lra']}"
-            f":measured_thresh={stats['input_thresh']}"
-            f":offset={stats.get('target_offset', 0)}"
-            f":linear=true:print_format=summary")
+        return limiter
+    gain = TARGET_LUFS - float(stats["input_i"])
+    return f"volume={gain:.2f}dB,{limiter}"
 
 
 def video(src, outdir, head, dur, height=720, fps=30, crf=28, name="bg.mp4"):

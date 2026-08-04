@@ -16,6 +16,55 @@ from octave import resolve_octave
 ITG_SYNC_BIAS = 0.008
 
 
+# Tempo relations to test once the comb filter has settled. Halving and
+# doubling are the familiar ones; 3:2 and 2:3 are not, and they are what a
+# shuffle or a triplet-flavoured groove looks like to an autocorrelation --
+# the alias is perfectly self-consistent, it is just two thirds of the real
+# tempo. Two songs shipped that way (113.33 for a true 170, 99.95 for a true
+# 150) and both played off-beat for their whole length.
+RELATIONS = (1.0, 2.0, 0.5, 1.5, 2.0 / 3.0)
+BPM_RANGE = (55.0, 260.0)
+
+
+def _grid_fit(env, times, strengths, cand):
+    """Refine to `cand` and report what fraction of onsets land on its grid."""
+    try:
+        rb, rt0, _ = refine(env, cand)
+        _, _, _, used, total = fit(times, strengths, rb, rt0)
+    except Exception:
+        return None
+    return (used / total, rb, rt0) if total else None
+
+
+def _best_relation(env, times, strengths, bpm, t0, margin=0.15):
+    """Pick among related tempos by how well the onsets land on the grid.
+
+    The comb filter cannot separate these -- every relation scores well on a
+    signal that contains all of them. What does separate them is the fraction
+    of onsets falling on a 16th of the candidate: the true tempo caught 89%
+    where its 2:3 alias caught 42%.
+
+    A relation is only adopted when it wins by `margin`, because the measure
+    is not neutral between them. Doubling the tempo halves the grid spacing
+    *and* the tolerance, so the two effects very nearly cancel and an exact
+    octave scores identically -- one song tied at 85% both ways, and breaking
+    that tie on residual alone silently doubled a tempo that was already
+    right. Only a decisive win means the comb filter actually misread it.
+    """
+    base = _grid_fit(env, times, strengths, bpm)
+    if base is None:
+        return bpm, t0
+    best = base
+    for mult in RELATIONS:
+        cand = bpm * mult
+        if mult == 1.0 or not BPM_RANGE[0] <= cand <= BPM_RANGE[1]:
+            continue
+        alt = _grid_fit(env, times, strengths, cand)
+        if alt and alt[0] > base[0] + margin and alt[0] > best[0]:
+            best = alt
+    return best[1], best[2]
+
+
 def resolve(path, bpm_hint=None):
     y = decode(path)
     dur = len(y) / 22050
@@ -25,6 +74,8 @@ def resolve(path, bpm_hint=None):
     # of BPM either side of its seed, so without a hint the tempo has to come
     # from autocorrelation first -- seeding it with a default would simply
     # never find a fast song.
+    times, strengths = pick_onsets(env)
+
     if bpm_hint:
         comb_bpm, comb_t0, _ = refine(env, bpm_hint)
     else:
@@ -38,8 +89,8 @@ def resolve(path, bpm_hint=None):
         # correct 99 to 198, and every chart built on that was wrong.
         if comb_fit < rough_fit:
             comb_bpm, comb_t0, comb_fit = rough_bpm, rough_t0, rough_fit
-
-    times, strengths = pick_onsets(env)
+        comb_bpm, comb_t0 = _best_relation(env, times, strengths,
+                                           comb_bpm, comb_t0)
     bpm, t0, res, used, total = fit(times, strengths, comb_bpm, comb_t0)
 
     # Snap to whichever 16th agrees with the comb filter's beat phase.

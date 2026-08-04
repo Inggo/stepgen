@@ -14,6 +14,125 @@ with two things done differently:
   charts double-step constantly. Here a beam search tracks foot positions and
   scores candidates on double-steps, crossovers, movement, and variety.
 
+## Charting a song, step by step
+
+**1. Build it.** `--url`, `--title`, `--artist` and `--pack` are the whole
+requirement; everything else has a default worth trusting on the first pass.
+
+```bash
+cd ~/itgmania/stepgen
+python3 stepgen.py --url "https://youtu.be/VIDEO_ID" \
+    --title "曲名" --artist "Artist" --pack "My Pack" \
+    --titletranslit "Kyokumei"      # only when the title is not Latin script
+```
+
+The URL is recorded in the `.ssc`, so the song can always be rebuilt later
+without hunting for it again. Add `--novideo` to skip the background video —
+it is most of the build time.
+
+**2. Audit it.** Never skip this; it catches things that are invisible until
+someone is standing on the pad.
+
+```bash
+python3 review.py "/path/to/Songs/My Pack/Song/song.ssc"
+```
+
+Want `structure OK`, and **zero** in `fast`, `run@8th` and `tight` on
+everything below Challenge. Anything else there means a post-processing pass
+broke a rule that placement had enforced.
+
+**3. Restart ITGMania.** It caches parsed songs; `stepgen.py` drops the cache
+entry but the game only re-reads at startup.
+
+**4. Play it, then adjust.** Every setting below is stored in the `.ssc` and
+reused by later rebuilds, so fixes accumulate rather than having to be
+repeated:
+
+| symptom | fix |
+|---|---|
+| steps land off the music | see *When a song feels off-beat* |
+| notes over a logo sting or spoken intro | `--starts-at 0:25` |
+| song runs on past where it should end | `--cut 2:22` |
+| a section is too sparse or too busy | `--sections` (see *Section labels*) |
+| too loud or too quiet against other packs | `--renormalize` |
+
+All of these except the loudness one work through `--rechart`, which reuses
+the existing audio, artwork and video:
+
+```bash
+python3 stepgen.py --rechart --title "Song" --pack "My Pack" --starts-at 0:25
+```
+
+## When a song feels off-beat
+
+**1. Measure it.** The number that matters is the fraction of onsets landing
+on the grid:
+
+```bash
+python3 -c "
+import re,sys; sys.path.insert(0,'.')
+import timing
+p='/path/to/Songs/My Pack/Song'
+t=open(p+'/song.ssc',encoding='utf-8').read()
+b=float(re.search(r'#BPMS:0\.000=([\d.]+);',t).group(1))
+o=float(re.search(r'#OFFSET:(-?[\d.]+);',t).group(1))
+r=timing.resolve(p+'/song.ogg',b)
+print(f'sync {1000*(r[\"offset\"]-o):+.1f}ms  resid {r[\"resid_ms\"]:.1f}ms  '
+      f'on-grid {100*r[\"used\"]/r[\"total\"]:.0f}%')"
+```
+
+- **85–96% on-grid** is healthy. If it still feels wrong the tempo is
+  probably in the wrong octave, which is a judgement call rather than an
+  error — confirm with `click.py`.
+- **Below ~60%** means the tempo is wrong.
+- **A large `sync`** (more than a few ms) means the chart disagrees with its
+  own audio, which should not happen and is a bug worth reporting.
+
+**2. Find the right tempo by ear** if you do not already know it:
+
+```bash
+python3 tap.py --title "Song" --pack "My Pack" --start 30
+```
+
+Tap the beat you would clap to. It prints the `--bpm-hint` to use.
+
+**3. Confirm before rebuilding.** `beat0 = -OFFSET + 0.008`:
+
+```bash
+python3 click.py ".../song.ogg" 40 10 "[(170.0, 0.026, 'a'), (85.0, 0.026, 'b')]"
+```
+
+Writes `click_a.wav` and `click_b.wav` — ten seconds from 0:40 with an
+accented 4/4 metronome over the music. Whichever puts the high click on the
+musical "one" is the right one.
+
+**4. Apply it.** This re-derives both tempo and beat 0 from the shipped
+audio and keeps any `--cut`:
+
+```bash
+python3 stepgen.py --rechart --title "Song" --pack "My Pack" --bpm-hint 170
+```
+
+### Songs that cannot be fixed this way
+
+`#BPMS` is written with a single entry, so the whole song is assumed to hold
+one tempo and one phase. A song that changes tempo, pauses, or drifts cannot
+be represented, and no `--bpm-hint` will rescue it. The signature is a low
+on-grid fraction that no candidate tempo improves.
+
+To find out whether it is the whole song or one section, measure how tightly
+the onsets cluster on the grid over time — a section that is following a
+different pulse drops from ~0.9 to ~0.2:
+
+```python
+ph = ((onset_times - beat0) % step) / step * 2 * np.pi
+tightness = abs(np.exp(1j * ph).mean())        # per window
+```
+
+If only a late section is bad, `--cut` before it. If only the opening is,
+`--starts-at` after it. If it is the whole song, it needs a different source
+or a different song.
+
 ## Usage
 
 ```bash
@@ -40,6 +159,83 @@ python3 review.py "/path/to/Songs/My Pack/Song/song.ssc"
 
 Restart ITGMania afterwards — it caches parsed songs, and `stepgen.py` drops
 the relevant cache entry but the game only re-reads at startup.
+
+## Where the chart starts
+
+A lead-in can be perfectly loud and still have nothing to step to — a label
+sting, a spoken intro, a long ambient build. The loudness gate only knows
+about silence, so tell it directly:
+
+```bash
+python3 stepgen.py --rechart --title "Song" --pack "My Pack" --starts-at 0:25
+```
+
+`--startsat`, `--silence-until` and `--silenceuntil` are the same flag. The
+time is on the source timeline, like `--sections` and `--cut`, and it is
+enforced at row precision rather than measure precision — a measure runs a
+couple of seconds, which is long enough to leave notes inside a 5-second
+label sting. Stored in the `.ssc` and reused by later rebuilds;
+`--starts-at ''` clears it.
+
+## Loudness
+
+One gain for the whole song, then a true-peak limiter — set in `assets.py`:
+
+```
+volume=<TARGET_LUFS - measured>dB, alimiter=limit=-2dB:level=disabled
+```
+
+**Do not replace this with `loudnorm`'s `linear=true`.** It reads as the
+transparent option and does the opposite: its gain is capped so the output
+peak clears the ceiling, so a song whose peak already exceeds it gets turned
+*down* however quiet it is. That left the loudest-peaking songs in this
+library 4 dB below target while others sat on it — a 5.1 dB spread, with 8 of
+21 songs decoding above full scale. Gain-then-limit brings that to 1.8 dB with
+every peak under −0.4 dBTP.
+
+`LIMIT_TP` sits below `TARGET_TP` on purpose: Vorbis does not decode back to
+the samples it was given, and near a ceiling that difference goes upward —
+measured at +0.39 to +1.05 dB here. Limiting to −1.0 ships at −0.6 or worse.
+
+`TARGET_LUFS` is −7.0 because that is where the DDR packs sit (median −7.9,
+peaks routinely over 0 dBTP). Match the library, not a streaming standard;
+−14 LUFS would leave this pack 6 dB quieter than everything else installed.
+
+## Section labels
+
+Automatic detection decides how dense each part of the song should be. Where
+it guesses wrong — a chorus that strips its instruments out, a pre-chorus as
+loud as the chorus it feeds — label the sections by hand:
+
+```bash
+python3 sections.py --title "Song" --pack "My Pack"   # prints a spec to edit
+python3 stepgen.py --rechart --title "Song" --pack "My Pack" \
+  --sections "0:00=intro, 0:15=verse, 0:42=chorus, 1:10=silent"
+```
+
+Times are on the **source** timeline — what you read off YouTube — and the
+silence trimmed from the front is recorded as `// stepgen-head:` so they line
+up. They snap to the nearest measure, so whole seconds are precise enough.
+
+Labels are stored in the `.ssc` and reused by every later `--rechart`.
+`--sections ''` clears them and returns the song to automatic detection.
+
+Four settings persist this way, each as a `// stepgen-*` comment the game
+ignores: `head`, `sections`, `startsat` and `source`. `--source` records where
+the audio came from (`--url` fills it in automatically) so a song can be
+rebuilt later — nothing else in the folder remembers it, since the download
+goes to a temp directory that is cleaned up. Backfill one with
+`--rechart --source "https://youtu.be/..."`.
+
+Roles set a density multiplier, from `chorus` at 1.30 down to `break` at 0.65.
+**`silent` (or `none` / `skip`) is 0.0** — the chart sits out entirely, on
+every difficulty. Use it for a spoken intro, a rubato bridge or a false ending
+where even a sparse pulse is wrong. There is no way to sit out on one
+difficulty only.
+
+Note that section labels only change *how many* notes a passage gets. They
+never move a note in time — if the steps do not land on the music, that is
+tempo or offset (`tap.py`, then `--bpm-hint`), and labels will not help.
 
 ## Layout
 

@@ -194,6 +194,13 @@ def audit(bpm, offset, diff, meter, measures):
                 elif v == "1" and c in open_hold:
                     problems.append(
                         f"beat {beat:.2f} col {NAMES[c]}: step inside an open hold")
+            # A jump while a foot is pinned cannot be danced: the free foot
+            # would have to cover two panels at once. This went unreported
+            # until it appeared 22 times in one build.
+            if down and sum(1 for v in line if v in "12") > 1:
+                problems.append(
+                    f"beat {beat:.2f}: jump while a hold is open on "
+                    f"{','.join(NAMES[c] for c in sorted(down))}")
             panels = [c for c, v in enumerate(line) if v in "12"]
             if panels:
                 events.append((-offset + beat * period, panels, beat))

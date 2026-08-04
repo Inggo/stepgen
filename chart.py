@@ -73,6 +73,18 @@ def tempo_limits(tier, period):
     return period * JACK_BEATS, max(DOUBLE_FLOOR, period * DOUBLE_BEATS)
 
 
+# How often a note is a jump or a hold, given the rest that follows it.
+# Measured over 450 official DDR charts (Easy/Medium/Hard): a note followed by
+# four beats of rest is emphasised 95% of the time, where mid-run it is 2%.
+# Nothing in the generator knew what a phrase ending was, so it emphasised 3%
+# of them -- the largest single stylistic gap left against hand-made charts.
+#   rest in beats, P(jump), P(hold)
+ENDING_RATES = ((4.0, 0.33, 0.63), (2.0, 0.19, 0.21), (0.75, 0.13, 0.06))
+# Fraction of the measured rate actually applied. Half to start: matching DDR
+# outright would roughly triple the hold count in one step, and this is a
+# change to be judged by ear before it is trusted.
+ENDING_SCALE = 0.5
+
 ROWS_PER_MEASURE = 48          # 12 per beat: supports both 16ths and 12ths
 VALID_ROWS = (4, 8, 12, 16, 24, 32, 48)
 
@@ -85,7 +97,8 @@ class Difficulty:
     def __init__(self, name, meter, step_rows, nps, jumps, jump_gap, crossovers,
                  holds=0.0, hold_rate=0.03, physical=0.25, jump_rest=1.0,
                  jump_rest_secs=0.0, burst_rows=None, burst_rate=0.0,
-                 jacks=False, hold_gap=0.0, onbeat_bias=0.0):
+                 jacks=False, hold_gap=0.0, onbeat_bias=0.0,
+                 ending_scale=0.0):
         self.name = name          # StepMania difficulty slot
         self.meter = meter        # displayed block rating
         self.step_rows = step_rows  # grid divisor: 12=4ths, 6=8ths, 3=16ths
@@ -137,6 +150,9 @@ class Difficulty:
         # in units of the measure's mean salience. Off-beat notes are only
         # comfortable once the pulse is already established underneath them.
         self.onbeat_bias = onbeat_bias
+        # Share of ENDING_RATES applied when marking the end of a phrase.
+        # 0 leaves the tier alone.
+        self.ending_scale = ending_scale
 
 
 TIERS = [
@@ -145,17 +161,17 @@ TIERS = [
     # Easy needs 8ths: at slower tempos a 4ths-only chart hits the same
     # density ceiling as Beginner and the two become indistinguishable.
     Difficulty("Easy",      3,  6, 2.0, 0.000, 0.0, np.inf, 2.0, 0.020, 0.80, 2.0, 0.00,
-               hold_gap=0.45, onbeat_bias=0.80),
+               hold_gap=0.45, onbeat_bias=0.80, ending_scale=ENDING_SCALE),
     Difficulty("Medium",    5,  6, 3.4, 0.015, 2.4, np.inf, 3.0, 0.030, 0.50, 1.0, 0.00,
-               hold_gap=0.35, onbeat_bias=0.55),
+               hold_gap=0.35, onbeat_bias=0.55, ending_scale=ENDING_SCALE),
     # Hard is where the absolute floor does the work: 300ms lets a jump into
     # an 8th through at 90 BPM, where there is time for it, and blocks the
     # same pattern at 138 and above, where there is not.
     Difficulty("Hard",      8,  6, 5.2, 0.035, 1.6, 14.0,   4.0, 0.040, 0.30, 0.4, 0.30,
                burst_rows=3, burst_rate=0.18,
-               hold_gap=0.20, onbeat_bias=0.25),
+               hold_gap=0.20, onbeat_bias=0.25, ending_scale=ENDING_SCALE),
     Difficulty("Challenge", 11, 3, 8.0, 0.060, 1.0,  7.0,   6.0, 0.050, 0.25, 0.0, 0.15,
-               jacks=True),
+               jacks=True, ending_scale=ENDING_SCALE),
 ]
 
 
@@ -218,7 +234,7 @@ def activity(grid, window_measures=2):
     return np.clip((smooth - lo) / (hi - lo + 1e-9), 0.0, 1.0)
 
 
-def select(grid, tier, act, section_mult=None):
+def select(grid, tier, act, section_mult=None, start_row=0, src_map=None):
     """Choose which rows get a note, measure by measure."""
     measures, period = grid["measures"], grid["period"]
     sal = grid["salience"]
@@ -262,10 +278,29 @@ def select(grid, tier, act, section_mult=None):
             if section_mult is not None:
                 s *= float(section_mult[m])
             score.append(s)
-        n = int(measures * tier.burst_rate)
-        if n:
-            ranked = np.argsort(score)[::-1]
-            bursts = {int(m) for m in ranked[:n] if score[m] > 0}
+        # A burst measure gets copied into every repeat of its section, so
+        # seeding `rate` of them lands nearly twice that many in the finished
+        # chart -- 34% where 18% was asked for, arriving as runs of four bars.
+        # Count each seed as itself plus its copies, and never place two side
+        # by side: a burst is an accent, and four in a row is a stream.
+        copies = {}
+        dest = set()
+        for st, srcm, ln in structure.spans(src_map or {}):
+            for k in range(ln):
+                dest.add(st + k)
+                copies[srcm + k] = copies.get(srcm + k, 0) + 1
+        burst_budget = measures * tier.burst_rate
+        ranked = [int(m) for m in np.argsort(score)[::-1] if score[m] > 0]
+        used = 0.0
+        for m in ranked:
+            if used >= burst_budget:
+                break
+            if m in dest:
+                continue          # it will inherit its source's burst
+            if (m - 1) in bursts or (m + 1) in bursts:
+                continue
+            bursts.add(m)
+            used += 1 + copies.get(m, 0)
 
     chosen = []
     for m in range(measures):
@@ -297,17 +332,37 @@ def select(grid, tier, act, section_mult=None):
             # song straddle the boundary between silence and music, so a
             # measure-level test happily drops notes into the lead-in or the
             # fade-out. Downbeats are worth keeping, but not in silence.
+            if base + r < start_row:
+                continue          # before the song proper starts
             if loud[base + r] < SILENCE_DB or base + r > last_audible:
                 continue
             if sal[base + r] <= 0.0 and r != 0:
                 continue
             keep.append(r)
+        # If the salient rows could not fill the budget, fall back to the beat.
+        #
+        # A row is skipped when the onset detector finds nothing on it, which
+        # is right for picking *which* offbeats to use and wrong when a whole
+        # bar is sustained -- a held chord has no attacks in it at all, so the
+        # bar comes out with two notes in it and reads as a hole in the chart.
+        # The quarter note is always a defensible place to step: it is the
+        # pulse the player is already following. Capped by the same budget, so
+        # this only lifts bars that fell short, never pushes any past target.
+        if len(keep) < n:
+            for r in range(0, ROWS_PER_MEASURE, 12):
+                if len(keep) >= n:
+                    break
+                if r in keep or base + r < start_row:
+                    continue
+                if loud[base + r] < SILENCE_DB or base + r > last_audible:
+                    continue
+                keep.append(r)
         for r in sorted(keep):
             chosen.append(base + r)
-    return align_runs(chosen, loud, tier)
+    return align_runs(chosen, loud, tier, floor=start_row)
 
 
-def align_runs(chosen, loud, tier, chain=6, min_run=3):
+def align_runs(chosen, loud, tier, chain=6, min_run=3, floor=0):
     """Make every run of fast notes begin on a beat.
 
     A stream that starts on the "and" gives the player nothing to sync the
@@ -330,7 +385,10 @@ def align_runs(chosen, loud, tier, chain=6, min_run=3):
         run = rows[i:j + 1]
         if len(run) >= min_run and run[0] % 12:
             beat = run[0] - run[0] % 12
-            if (beat not in taken and run[0] - beat <= chain
+            # `floor` keeps the pull-back from reaching behind the point the
+            # song starts -- otherwise a run beginning on the first note would
+            # plant one in the silence just before it.
+            if (beat >= floor and beat not in taken and run[0] - beat <= chain
                     and loud[beat] >= SILENCE_DB):
                 taken.add(beat)
                 run = [beat] + run
@@ -538,9 +596,19 @@ def place(rows, times, grid, tier, sustains=(), bounds=(), beam=24, seed=0):
                 logits.append(NGRAM_WEIGHT * lp - tier.physical * c)
 
         if not cands:
-            # Only reachable if a hold pins one foot and this row wanted to
-            # open another. Drop the note rather than inventing a panel --
-            # a fabricated one lands inside the open hold.
+            # The sampler can walk into a stance with no legal move at all --
+            # both feet on the same panel with the alternating foot facing a
+            # jack, say. Dropping the note is the right call; leaving the
+            # stance untouched is not. Nothing updates, so the next note is
+            # stuck identically, and the chart keeps dropping until a gap long
+            # enough to lift the double-step ban happens along: one song lost
+            # 26 notes across five bars, two of which emptied completely.
+            #
+            # A dropped note is a rest, and after a rest either foot may lead.
+            # Clearing it costs one note instead of a bar and, unlike relaxing
+            # the bans, cannot introduce the leg switch the ban exists to
+            # prevent -- trying that put four of them into a Medium chart.
+            last = None
             path.append(((), None))
             continue
 
@@ -608,6 +676,22 @@ def drop_inaudible(events, loud):
     last = audible[-1] if len(audible) else len(loud)
     return {r: cols for r, cols in events.items()
             if r <= last and (r >= len(loud) or loud[r] >= SILENCE_DB)}
+
+
+def drop_silenced(events, section_mult, start_row=0):
+    """Clear anything the chart is meant to sit out: a zero-density section,
+    or the lead-in before the song proper starts.
+
+    select() already refuses both, but apply_repeats copies whole measure
+    ranges and will cheerfully drop a chorus's steps into one. Same
+    re-imposition as drop_inaudible, for the same reason.
+    """
+    silent = ({m for m, v in enumerate(section_mult) if v <= 0.0}
+              if section_mult is not None else set())
+    if not silent and start_row <= 0:
+        return events
+    return {r: cols for r, cols in events.items()
+            if r >= start_row and r // ROWS_PER_MEASURE not in silent}
 
 
 def fix_footing(events, bpm, tier, beam=32):
@@ -735,7 +819,13 @@ def fix_run_starts(events, tier, chain=6, min_run=3):
     """
     if tier.onbeat_bias <= 0:
         return events
-    rows, drop = sorted(events), set()
+    # Only rows the player actually steps on. A row holding nothing but a
+    # release chains into the run as if it were a note, which both moves the
+    # apparent start of the run and -- since a release must not be trimmed --
+    # stops the trim before it reaches the real off-beat first step.
+    rows = sorted(r for r, cols in events.items()
+                  if any(ch in "12" for ch in cols.values()))
+    drop = set()
     i = 0
     while i < len(rows):
         j = i
@@ -780,6 +870,88 @@ def sanitise_holds(events):
     return {r: cols for r, cols in events.items() if cols}
 
 
+def emphasise_endings(events, bpm, beat0, tier, loud=None, seed=0):
+    """Mark the end of a phrase with a hold or a jump.
+
+    Real charts do this and this one did not: against 450 DDR charts a note
+    followed by four beats of rest is a hold 63% of the time and a jump 33%,
+    where these charts emphasised 3% of them. See ENDING_RATES.
+
+    This is the one place where adding a hold or a jump is safe by
+    construction. Everywhere else a hold pins a foot while the other covers
+    whatever runs underneath, and a jump lands both feet in front of the next
+    note -- which is what tier.holds, hold_gap and jump_rest all guard
+    against. At a phrase ending the rest supplies that clearance by
+    definition: nothing sits under the hold, nothing crowds the jump landing.
+    """
+    if tier.ending_scale <= 0:
+        return events
+    rng = np.random.default_rng(seed + 977)
+    period = 60.0 / bpm
+    rows = sorted(events)
+    steps = [r for r in rows if any(ch in "12" for ch in events[r].values())]
+    nxt = dict(zip(steps, steps[1:]))
+    # A jump needs at least the clearance the tier would demand anywhere else,
+    # or it lands as a crowded jump under a different name.
+    jump_clear = max(tier.jump_rest * period, tier.jump_rest_secs, 0.30)
+
+    open_cols = set()
+    for r in rows:
+        cols = events[r]
+        for c, ch in cols.items():
+            if ch == "2":
+                open_cols.add(c)
+            elif ch == "3":
+                open_cols.discard(c)
+        if r not in nxt:
+            continue
+        # Nothing doing while a hold is open. A jump needs both feet and one
+        # of them is pinned, so it cannot be danced at all; a second hold pins
+        # the other foot too. place() has always guarded this and this pass
+        # did not -- it only refused to land *on* the held panel, which put 22
+        # impossible rows across the pack.
+        if open_cols:
+            continue
+        singles = [c for c, ch in cols.items() if ch == "1"]
+        if len(singles) != 1 or len(cols) != 1:
+            continue                      # already a jump, a hold, a release
+        col = singles[0]
+        rest_rows = nxt[r] - r
+        rest_beats = rest_rows / 12.0
+        rate = next(((pj, ph) for th, pj, ph in ENDING_RATES
+                     if rest_beats >= th), None)
+        if rate is None:
+            continue
+        pj, ph = (x * tier.ending_scale for x in rate)
+        u = rng.random()
+
+        if u < ph and tier.holds > 0:
+            # Run the hold to just short of the next note, and no longer than
+            # four beats -- past that it stops reading as an accent. Half a
+            # beat is the floor: most phrase endings here are followed by a
+            # single beat of rest, which is exactly where DDR puts its short
+            # holds, and a one-beat minimum rejected 86% of the candidates.
+            length = min(rest_rows - 3, 48)
+            end = r + length
+            # Do not hold into silence. The release has to land while the
+            # music is still going, or the player is left standing on a panel
+            # waiting out a gap -- which is the one way a phrase-ending hold
+            # can read as a mistake.
+            singing = (loud is None or end >= len(loud)
+                       or loud[end] >= AUDIBLE_DB)
+            free = col not in events.get(end, {})
+            if length >= 6 and singing and free:
+                events[r][col] = "2"
+                events.setdefault(end, {})[col] = "3"
+                continue
+        if u < ph + pj and tier.jumps > 0 and rest_beats * period >= jump_clear:
+            free = [p for p in range(4)
+                    if p != col and p not in open_cols and p not in cols]
+            if free:
+                events[r][int(rng.choice(free))] = "1"
+    return events
+
+
 def to_measures(events, measures):
     """Render events into .ssc measure blocks at minimal valid resolution."""
     per_measure = {}
@@ -817,8 +989,14 @@ def measure_chart(notes, bpm, beat0):
 
 
 def generate(y, bpm, beat0, duration, sustains=(), sections=None, head=0.0,
-             seed=0):  # noqa: C901
-    """Build every difficulty for one song."""
+             starts_at=None, seed=0):  # noqa: C901
+    """Build every difficulty for one song.
+
+    `starts_at` is the moment the song proper begins, on the source timeline;
+    nothing is charted before it. Distinct from the loudness gate, which only
+    knows about silence -- a label sting or a spoken intro is perfectly loud
+    and still has nothing to step to.
+    """
     grid = build_grid(y, bpm, beat0, duration)
     act = activity(grid)
     src_map, _ = structure.analyse(y, bpm, beat0, grid["measures"])
@@ -832,21 +1010,36 @@ def generate(y, bpm, beat0, duration, sustains=(), sections=None, head=0.0,
     else:
         section_mult, section_list = structure.sections(
             y, bpm, beat0, grid["measures"], loud_per_measure, act)
+    # Row rather than measure precision: a measure runs a couple of seconds,
+    # which is long enough to leave notes inside a five-second label sting.
+    start_row = 0
+    if starts_at is not None:
+        start_row = max(0, int(np.ceil(
+            (starts_at - head - beat0) / (60.0 / bpm) * (ROWS_PER_MEASURE / 4))))
     bounds = set()
     for start, source, length in structure.spans(src_map):
         for m in (start, start + length, source, source + length):
             bounds.add(m * ROWS_PER_MEASURE)
     charts = []
     for tier in TIERS:
-        rows = select(grid, tier, act, section_mult)
+        rows = select(grid, tier, act, section_mult, start_row, src_map)
         path = place(rows, grid["times"], grid, tier,
                      sustains=sustains, bounds=bounds, seed=seed)
         assert len(path) == len(rows), f"{tier.name}: {len(path)} != {len(rows)}"
         events = to_events(rows, path, grid["measures"])
         events = apply_repeats(events, src_map)
-        events = sanitise_holds(drop_inaudible(events, grid["loudness"]))
+        events = drop_silenced(drop_inaudible(events, grid["loudness"]),
+                               section_mult, start_row)
+        # sanitise_holds last of the three: either gate can strip a hold's
+        # release and leave its head open.
+        events = sanitise_holds(events)
         events = fix_footing(events, bpm, tier)
         events = fix_run_starts(events, tier)
+        # Last, so nothing downstream undoes it: fix_footing would see the new
+        # jump as a stance to foot around, and fix_run_starts counts a hold
+        # release as part of a run.
+        events = emphasise_endings(events, bpm, beat0, tier,
+                                   grid["loudness"], seed)
         notes = to_measures(events, grid["measures"])
         # Only heads count as notes; "3" is a hold release, not something the
         # player steps on.
@@ -873,4 +1066,5 @@ def generate(y, bpm, beat0, duration, sustains=(), sections=None, head=0.0,
         cur.meter = max(cur.meter, prev.meter + 1)
     grid["sections"] = section_list
     grid["sections_spec"] = sections          # resolved to times, if given
+    grid["starts_at"] = starts_at
     return grid, charts

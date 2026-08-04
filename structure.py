@@ -144,6 +144,11 @@ ROLE_DENSITY = {
     "solo": 1.15, "instrumental": 1.10,
     "break": 0.65, "breakdown": 0.65, "quiet": 0.65,
     "outro": 0.70,
+    # No steps at all. For a passage the chart should sit out entirely -- a
+    # spoken intro, a rubato bridge, a false ending -- where even the sparse
+    # pulse a "break" keeps is wrong. Note this silences the section for
+    # *every* difficulty; there is no way to sit out on Beginner alone.
+    "silent": 0.0, "silence": 0.0, "none": 0.0, "skip": 0.0,
 }
 
 

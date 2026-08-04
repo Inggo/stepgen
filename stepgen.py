@@ -142,8 +142,8 @@ def clear_cache(pack, song):
 
 def build(audio_src, outdir, title, artist, *, bpm_hint=None, video_src=None,
           art_src=None, titletranslit="", artisttranslit="", credit="stepgen",
-          lead_in=1.2, tail=2.0, cut=None, sections=None, normalize=True,
-          quiet=False):
+          lead_in=1.2, tail=2.0, cut=None, sections=None, starts_at=None,
+          source=None, normalize=True, quiet=False):
     os.makedirs(outdir, exist_ok=True)
     log = (lambda *a: None) if quiet else print
 
@@ -184,7 +184,7 @@ def build(audio_src, outdir, title, artist, *, bpm_hint=None, video_src=None,
             log(f"    {float(stats['input_i']):+.1f} LUFS, "
                 f"{float(stats['input_tp']):+.1f} dBTP -> "
                 f"{assets.TARGET_LUFS:.1f} LUFS")
-        filters.append(assets.loudnorm_filter(stats))
+        filters.append(assets.normalize_filter(stats))
 
     log("  audio...")
     # -vn is essential, not tidiness: when the source is a video file, ffmpeg
@@ -208,6 +208,23 @@ def build(audio_src, outdir, title, artist, *, bpm_hint=None, video_src=None,
         vid = assets.video(video_src, outdir, head, dur)
         bgchanges = f"0.000={vid}=1.000=0=0=1====="
 
+    # Re-measure beat 0 on the file that actually ships, not on the source.
+    #
+    # The trim, the filter chain and the Vorbis round trip each move the signal
+    # by a few milliseconds -- measured at +8.4ms for a bare trim-and-encode and
+    # +13ms with the limiter in front of it, and it varies with the source's own
+    # codec. Timing the source instead leaves every chart that much out of step
+    # with its own audio, and worse, makes the note-selection grid sample the
+    # onset envelope off its peaks: one song lost 57% of its notes that way.
+    #
+    # The tempo cannot drift here, so it is pinned as the hint; only the phase
+    # is being recovered.
+    log("  re-timing against the encoded audio...")
+    enc = timing.resolve(os.path.join(outdir, music), bpm)
+    shift = (enc["beat0"] - beat0) * 1000
+    beat0 = enc["beat0"]
+    log(f"    beat 0 moved {shift:+.1f}ms by encoding; using the encoded value")
+
     log("  charts...")
     yt = decode(os.path.join(outdir, music))
     env = onset_envelope(yt)
@@ -215,20 +232,26 @@ def build(audio_src, outdir, title, artist, *, bpm_hint=None, video_src=None,
     sustains = holds.find(yt, onsets, env, bpm, beat0)
     grid, charts = chart.generate(yt, bpm, beat0, chart_dur,
                                   sustains=sustains, sections=sections,
-                                  head=head)
+                                  head=head, starts_at=starts_at)
 
     samplestart = beat0 + int(grid["measures"] * 0.35) * 4 * period
     ssc = SSC_HEADER.format(
         title=title, artist=artist, titletranslit=titletranslit,
         artisttranslit=artisttranslit, credit=credit, music=music,
         banner=art.get("banner", ""), background=art.get("bg", ""),
-        jacket=art.get("jacket", ""), offset=r["offset"],
+        jacket=art.get("jacket", ""), offset=enc["offset"],
         samplestart=samplestart, samplelength=30.0, bpm=bpm,
         bgchanges=bgchanges)
     # Seconds trimmed off the front. Recorded so section times can be given
     # on the source timeline -- what you read off YouTube -- rather than the
     # shipped file's, which starts partway in.
     ssc += f"// stepgen-head: {head:.3f}\n"
+    if source:
+        # Where the audio came from. A comment rather than #ORIGIN so the game
+        # never shows it, and so it survives every later --rechart untouched.
+        ssc += f"// stepgen-source: {source}\n"
+    if starts_at is not None:
+        ssc += f"// stepgen-startsat: {starts_at:.3f}\n"
     if grid.get("sections_spec"):
         # Kept in the file so --rechart does not silently lose it, and stored
         # resolved to times so it cannot drift if boundary detection changes.
@@ -246,7 +269,7 @@ def build(audio_src, outdir, title, artist, *, bpm_hint=None, video_src=None,
         f"{len(y)/SR - end:.2f}s tail -> {dur:.1f}s"
         + (f"  (cut at {chart_dur:.1f}s + {CUT_FADE:.0f}s fade)"
            if fade_at is not None else ""))
-    log(f"    {bpm:.4f} BPM  #OFFSET:{r['offset']:.4f}  "
+    log(f"    {bpm:.4f} BPM  #OFFSET:{enc['offset']:.4f}  "
         f"{grid['measures']} measures  ({len(sustains)} sustains found)")
     log(f"    cache entry {'cleared' if cleared else 'not present'}")
     for tier, _, s in charts:
@@ -274,14 +297,17 @@ def renormalize(outdir, quiet=False):
     if not stats:
         raise SystemExit("could not measure loudness")
     before = float(stats["input_i"])
-    if abs(before - assets.TARGET_LUFS) < 0.3:
-        log(f"  {before:+.1f} LUFS, already on target")
+    peak = float(stats["input_tp"])
+    # Loudness alone is not enough to call it done: a song can sit on target
+    # and still decode above full scale, which is what the limiter is for.
+    if abs(before - assets.TARGET_LUFS) < 0.3 and peak <= assets.TARGET_TP:
+        log(f"  {before:+.1f} LUFS, {peak:+.1f} dBTP, already on target")
         return
 
     tmp = music + ".tmp.ogg"
     subprocess.run(
         ["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", music, "-vn",
-         "-af", assets.loudnorm_filter(stats),
+         "-af", assets.normalize_filter(stats),
          "-c:a", "libvorbis", "-q:a", "6", "-ar", "44100", tmp],
         check=True, stdin=subprocess.DEVNULL)
     os.replace(tmp, music)
@@ -292,7 +318,8 @@ def renormalize(outdir, quiet=False):
         f"{float(after['input_tp']):+.1f} dBTP)")
 
 
-def rechart(outdir, sections=None, quiet=False):
+def rechart(outdir, sections=None, starts_at=None, source=None,
+            bpm_hint=None, quiet=False):
     """Regenerate only the charts, reusing everything already in the folder.
 
     Skips the download, transcode, artwork and video re-encode -- all of
@@ -321,11 +348,23 @@ def rechart(outdir, sections=None, quiet=False):
         # one clears it, returning the song to automatic detection. Testing
         # truthiness here instead would make --sections '' silently keep the
         # old labels.
-        header = re.sub(r"^// stepgen-sections: .*$", "", header,
-                        flags=re.M).rstrip() + "\n"
         sections = sections or None
     elif kept:
         sections = kept.group(1).strip()
+    # Same carry-forward for the two other stored settings.
+    if starts_at is None:
+        m = re.search(r"^// stepgen-startsat: ([\d.]+)$", txt, re.M)
+        starts_at = float(m.group(1)) if m else None
+    elif starts_at < 0:
+        starts_at = None            # --starts-at '' clears it
+    if source is None:
+        m = re.search(r"^// stepgen-source: (.*)$", txt, re.M)
+        source = m.group(1).strip() if m else None
+    # Strip unconditionally: these are written back below, so leaving the old
+    # ones in place appended a duplicate on every rebuild. One song had
+    # collected nine section lines.
+    header = re.sub(r"^// stepgen-(sections|startsat|source): .*\n?", "",
+                    header, flags=re.M).rstrip() + "\n"
     hm = re.search(r"^// stepgen-head: ([\d.]+)$", txt, re.M)
     head = float(hm.group(1)) if hm else 0.0
 
@@ -334,6 +373,25 @@ def rechart(outdir, sections=None, quiet=False):
     measures = len([m for m in body.split(",") if m.strip()])
 
     music = os.path.join(outdir, "song.ogg")
+
+    if bpm_hint:
+        # Re-derive the tempo, and with it beat 0, from the shipped audio.
+        # Without this a wrong tempo octave could only be corrected by
+        # rebuilding from source, which means having the source. Measured on
+        # song.ogg rather than on anything upstream, so the result is in step
+        # with the file the chart will actually play against.
+        end = beat0 + measures * 4 * period      # where the chart stops today
+        enc = timing.resolve(music, bpm_hint)
+        bpm, offset = enc["bpm"], enc["offset"]
+        beat0, period = -offset + timing.ITG_SYNC_BIAS, 60.0 / bpm
+        # Keep the same end time so a --cut decided earlier still holds.
+        measures = max(1, int((end - beat0) / (4 * period)))
+        header = re.sub(r"#BPMS:0\.000=[\d.]+;", f"#BPMS:0.000={bpm:.4f};",
+                        header)
+        header = re.sub(r"#OFFSET:-?[\d.]+;", f"#OFFSET:{offset:.4f};", header)
+        log(f"  re-timed to {bpm:.4f} BPM  #OFFSET:{offset:.4f}  "
+            f"{measures} measures")
+
     y = decode(music)
     env = onset_envelope(y)
     onsets, _ = pick_onsets(env)
@@ -341,9 +399,13 @@ def rechart(outdir, sections=None, quiet=False):
     grid, charts = chart.generate(y, bpm, beat0,
                                   beat0 + measures * 4 * period,
                                   sustains=sustains, sections=sections,
-                                  head=head)
+                                  head=head, starts_at=starts_at)
 
     out = header
+    if source:
+        out += f"// stepgen-source: {source}\n"
+    if starts_at is not None:
+        out += f"// stepgen-startsat: {starts_at:.3f}\n"
     if grid.get("sections_spec"):
         out += f"// stepgen-sections: {grid['sections_spec']}\n"
     credit = (re.search(r"#CREDIT:([^;]*);", txt) or [None, "stepgen"])[1]
@@ -399,6 +461,16 @@ def main():
                          '"0:00=chorus, 0:14=verse, 0:42=prechorus". Use '
                          'sections.py to get a template. Whole seconds are '
                          'enough; starts snap to the nearest measure')
+    ap.add_argument("--starts-at", "--startsat", "--silence-until",
+                    "--silenceuntil", dest="starts_at", default=None,
+                    help="when the song proper begins, e.g. 0:25 or 25. "
+                         "Nothing is charted before it -- for a label sting, "
+                         "a spoken intro or any lead-in that is audible but "
+                         "has nothing to step to")
+    ap.add_argument("--source", default=None,
+                    help="record where the audio came from (a URL or note). "
+                         "Stored as a comment in song.ssc, which the game "
+                         "ignores; set it on an existing song with --rechart")
     ap.add_argument("--cut", default=None,
                     help="end the song early, e.g. 2:22 or 142. Snapped to a "
                          "measure boundary and faded out")
@@ -419,7 +491,13 @@ def main():
         print("  done. Restart ITGMania to pick it up.")
         return
     if args.rechart:
-        rechart(outdir, sections=args.sections)
+        # An empty --starts-at clears a stored one; -1 is the sentinel for
+        # "cleared" so None can keep meaning "not supplied".
+        rechart(outdir, sections=args.sections, source=args.source,
+                bpm_hint=args.bpm_hint,
+                starts_at=(None if args.starts_at is None else
+                           (-1.0 if args.starts_at == "" else
+                            parse_time(args.starts_at))))
         print("  done. Restart ITGMania to pick it up.")
         return
     if not (args.url or args.audio):
@@ -442,6 +520,8 @@ def main():
               video_src=video, art_src=art,
               cut=parse_time(args.cut) if args.cut else None,
               sections=args.sections,
+              starts_at=parse_time(args.starts_at) if args.starts_at else None,
+              source=args.source or args.url,
               titletranslit=args.titletranslit,
               artisttranslit=args.artisttranslit)
     finally:
