@@ -18,7 +18,11 @@ TOP_HZ = 5000.0
 
 # Musical lengths a hold may take, in beats. Under two beats it reads as a
 # step with a tail rather than a hold worth pinning a foot for.
-LENGTHS = (2.0, 3.0, 4.0)
+# Candidate hold lengths, in beats. Two beats was too strict to be useful:
+# a singer holding a note across a chord change trips the harmonic-attack test
+# immediately, so whole songs yielded five or six sustains against a budget of
+# fourteen and the charts came out with four holds. A beat is still a hold.
+LENGTHS = (1.0, 1.5, 2.0, 3.0, 4.0)
 
 
 def _spectrogram(y):
@@ -64,10 +68,12 @@ def _at(env, t):
     return env[i0] * (1 - frac) + env[i0 + 1] * frac
 
 
-def find(y, onset_times, onset_env, bpm, beat0, min_gap_beats=2.0):
+def find(y, onset_times, onset_env, tempo, min_gap_beats=1.0):
     """Return [(start_time, length_beats, strength)] for onsets that sustain."""
     energy, hflux = analyse(y)
-    period = 60.0 / bpm
+    # Local period: under a tempo map a sustain's length in beats depends on
+    # where in the song it falls, not on one number for the whole file.
+    period_at = lambda t: tempo.period_at_beat(tempo.beat_of_t(t))
     floor = float(np.percentile(energy, 55))
     # A new harmonic attack ends the current note; drums no longer count.
     attack = float(np.percentile(hflux[hflux > 0], 80)) if (hflux > 0).any() else 1.0
@@ -79,7 +85,7 @@ def find(y, onset_times, onset_env, bpm, beat0, min_gap_beats=2.0):
             continue
         best = None
         for L in LENGTHS:
-            span = L * period
+            span = L * period_at(t0)
             probe = np.linspace(t0 + 0.06, t0 + span - 0.05,
                                 max(8, int(span * 30)))
             level = np.array([_at(energy, t) for t in probe])
@@ -94,7 +100,7 @@ def find(y, onset_times, onset_env, bpm, beat0, min_gap_beats=2.0):
     out.sort()
     kept = []
     for t, L, s in out:
-        if kept and t < kept[-1][0] + kept[-1][1] * period:
+        if kept and t < kept[-1][0] + kept[-1][1] * period_at(kept[-1][0]):
             continue
         kept.append((t, L, s))
     return kept

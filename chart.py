@@ -9,6 +9,7 @@ keeps the feet alternating and the body facing forward.
 The placement model is the part AutoStepper lacks -- it chooses columns with
 rand.nextInt(4), which is why its output double-steps constantly.
 """
+import copy
 import numpy as np
 from analyze import onset_envelope, FPS, FRAME_OFFSET, SR
 from bands import band_envelopes
@@ -91,6 +92,12 @@ VALID_ROWS = (4, 8, 12, 16, 24, 32, 48)
 # Pad geometry, for movement cost and crossover detection.
 PANELS = {0: (0.0, 1.0), 1: (1.0, 0.0), 2: (1.0, 2.0), 3: (2.0, 1.0)}  # L D U R
 LEFT, RIGHT = 0, 1
+# Which way a panel lies: L/R across, D/U along. A run that never leaves one
+# axis reads as a single repeated motion however much the panels alternate --
+# one chart held U/D for fourteen notes. The variety term cannot see this: it
+# counts repeats of a panel, and L,R,L,R repeats nothing.
+AXIS = {0: 0, 3: 0, 1: 1, 2: 1}
+AXIS_WEIGHT = 1.6
 
 
 class Difficulty:
@@ -160,17 +167,17 @@ TIERS = [
                onbeat_bias=1.00),
     # Easy needs 8ths: at slower tempos a 4ths-only chart hits the same
     # density ceiling as Beginner and the two become indistinguishable.
-    Difficulty("Easy",      3,  6, 2.0, 0.000, 0.0, np.inf, 2.0, 0.020, 0.80, 2.0, 0.00,
+    Difficulty("Easy",      3,  6, 2.0, 0.000, 0.0, np.inf, 2.0, 0.060, 0.80, 2.0, 0.00,
                hold_gap=0.45, onbeat_bias=0.80, ending_scale=ENDING_SCALE),
-    Difficulty("Medium",    5,  6, 3.4, 0.015, 2.4, np.inf, 3.0, 0.030, 0.50, 1.0, 0.00,
+    Difficulty("Medium",    5,  6, 3.4, 0.015, 2.4, np.inf, 3.0, 0.055, 0.50, 1.0, 0.00,
                hold_gap=0.35, onbeat_bias=0.55, ending_scale=ENDING_SCALE),
     # Hard is where the absolute floor does the work: 300ms lets a jump into
     # an 8th through at 90 BPM, where there is time for it, and blocks the
     # same pattern at 138 and above, where there is not.
-    Difficulty("Hard",      8,  6, 5.2, 0.035, 1.6, 14.0,   4.0, 0.040, 0.30, 0.4, 0.30,
+    Difficulty("Hard",      8,  6, 5.2, 0.035, 1.6, 14.0,   4.0, 0.045, 0.30, 0.4, 0.30,
                burst_rows=3, burst_rate=0.18,
                hold_gap=0.20, onbeat_bias=0.25, ending_scale=ENDING_SCALE),
-    Difficulty("Challenge", 11, 3, 8.0, 0.060, 1.0,  7.0,   6.0, 0.050, 0.25, 0.0, 0.15,
+    Difficulty("Challenge", 11, 3, 8.0, 0.060, 1.0,  7.0,   6.0, 0.045, 0.25, 0.0, 0.15,
                jacks=True, ending_scale=ENDING_SCALE),
 ]
 
@@ -199,15 +206,14 @@ def loudness_db(y, times, win=0.125):
     return db[idx]
 
 
-def build_grid(y, bpm, beat0, duration):
+def build_grid(y, tempo, duration):
     """Score every 48th-note slot by onset energy, per band."""
     total = onset_envelope(y)
     bands = band_envelopes(y)
-    period = 60.0 / bpm
-    measures = max(1, int(((duration - beat0) / period) // 4))
+    measures = max(1, int(tempo.beat_of_t(duration) // 4))
 
     rows = np.arange(measures * ROWS_PER_MEASURE)
-    times = beat0 + (rows / (ROWS_PER_MEASURE / 4)) * period
+    times = tempo.t_of_beat(rows / (ROWS_PER_MEASURE / 4))
 
     return {
         "measures": measures, "rows": rows, "times": times,
@@ -215,7 +221,7 @@ def build_grid(y, bpm, beat0, duration):
         "low": env_at(bands["low (kick)"], times),
         "mid": env_at(bands["mid (snare)"], times),
         "loudness": loudness_db(y, times),
-        "period": period,
+        "tempo": tempo,
     }
 
 
@@ -236,9 +242,14 @@ def activity(grid, window_measures=2):
 
 def select(grid, tier, act, section_mult=None, start_row=0, src_map=None):
     """Choose which rows get a note, measure by measure."""
-    measures, period = grid["measures"], grid["period"]
+    measures, tempo = grid["measures"], grid["tempo"]
     sal = grid["salience"]
-    measure_seconds = 4 * period
+    # Per measure now: under a tempo map a bar is not the same length twice.
+    # Taken as four times the local period rather than as a difference of two
+    # times -- the product is what the constant-tempo code computed, so a song
+    # with one tempo comes out bit-identical rather than a rounding step away.
+    measure_seconds = 4 * np.array([tempo.period_at_beat(4 * m)
+                                    for m in range(measures)])
 
     # A measure's budget scales with local activity, floored so quiet
     # sections still get a sparse pulse rather than nothing, then scaled by
@@ -411,7 +422,7 @@ def dist(a, b):
     return ((ax - bx) ** 2 + (ay - by) ** 2) ** 0.5
 
 
-def assign_holds(rows, times, sustains, tier, period, jump_rows, bounds=()):
+def assign_holds(rows, times, sustains, tier, tempo, jump_rows, bounds=()):
     """Map detected sustains onto selected rows. Returns row -> length in rows.
 
     A hold pins one foot, so the other has to carry everything underneath it.
@@ -431,7 +442,8 @@ def assign_holds(rows, times, sustains, tier, period, jump_rows, bounds=()):
             break
         # Snap to the nearest selected row, but only if it is genuinely close.
         cand = min(rowset, key=lambda r: abs(times[r] - t))
-        if abs(times[cand] - t) > period * 0.25 or cand in jump_rows:
+        if (abs(times[cand] - t) > tempo.period_at_beat(cand / 12.0) * 0.25
+                or cand in jump_rows):
             continue
         length = int(round(beats * 12))
         # Never let a hold straddle a repeat boundary. apply_repeats copies
@@ -456,8 +468,14 @@ def assign_holds(rows, times, sustains, tier, period, jump_rows, bounds=()):
         # Keep holds apart; back to back they stop reading as accents.
         if any(abs(cand - o) < max(length, L) + 48 for o, L in out.items()):
             continue
-        # End the hold a grid row early so the foot can reach the next note.
-        out[cand] = max(12, length - 3)
+        # End the hold on the tier's own grid, one step short of where the
+        # sustain actually stops. A fixed three-row trim was a 16th, which is
+        # off-grid for any tier coarser than that and forced whole measures to
+        # be written as 16ths when every note in them was a quarter.
+        step = tier.step_rows
+        out[cand] = max(step, (length // step) * step - step + step)
+        if out[cand] >= length:
+            out[cand] = max(step, ((length - 1) // step) * step)
     return out
 
 
@@ -499,6 +517,8 @@ def step_cost(foot, p, lf, rf, last, recent, pin, gap, tier, limits):
         c += tier.crossovers
     c += dist(here, p) * (0.5 if gap >= 0.2 else 1.8)
     c += VARIETY_WEIGHT * recent.count(p)
+    if len(recent) >= 3 and all(AXIS[q] == AXIS[p] for q in recent[-3:]):
+        c += AXIS_WEIGHT
     return c
 
 
@@ -513,7 +533,7 @@ def place(rows, times, grid, tier, sustains=(), bounds=(), beam=24, seed=0):
     """Sample foot positions note by note. Returns panels and hold lengths."""
     rng = np.random.default_rng(seed)
     low, mid = grid["low"], grid["mid"]
-    limits = tempo_limits(tier, grid["period"])
+    tempo = grid["tempo"]
     try:
         ngram = corpus.get_ngram_model()
     except (OSError, ValueError):
@@ -538,7 +558,7 @@ def place(rows, times, grid, tier, sustains=(), bounds=(), beam=24, seed=0):
         jump_rows = set(taken)
 
     hold_at = assign_holds(rows, times, sustains, tier,
-                           grid["period"], jump_rows, bounds)
+                           tempo, jump_rows, bounds)
 
     # state: (lf, rf, last_foot, recent_panels) -> (cost, path)
     #
@@ -552,6 +572,8 @@ def place(rows, times, grid, tier, sustains=(), bounds=(), beam=24, seed=0):
 
     for i, r in enumerate(rows):
         gap = times[r] - times[rows[i - 1]] if i else 1.0
+        period = tempo.period_at_beat(r / 12.0)
+        limits = tempo_limits(tier, period)
         hold_len = hold_at.get(r)
         # Release *after* the end row, not on it. to_events writes the hold's
         # release character at row `until`; releasing on that row lets a note
@@ -573,7 +595,7 @@ def place(rows, times, grid, tier, sustains=(), bounds=(), beam=24, seed=0):
             a, b = pairs[_sample(rng, logits)]
             lf, rf, last = a, b, None
             recent = (recent + (a, b))[-4:]
-            rest_until = times[r] + max(tier.jump_rest * grid["period"],
+            rest_until = times[r] + max(tier.jump_rest * period,
                                         tier.jump_rest_secs)
             path.append(((a, b), None))
             continue
@@ -694,7 +716,7 @@ def drop_silenced(events, section_mult, start_row=0):
             if r >= start_row and r // ROWS_PER_MEASURE not in silent}
 
 
-def fix_footing(events, bpm, tier, beam=32):
+def fix_footing(events, tempo, tier, beam=32):
     """Re-walk the finished chart and repair anything that cannot be footed.
 
     place() enforces the foot model note by note, but apply_repeats splices
@@ -716,14 +738,13 @@ def fix_footing(events, bpm, tier, beam=32):
     a pass that picks greedily at each note diverges from the footing place()
     sampled, then "repairs" hundreds of notes that were never broken.
     """
-    period = 60.0 / bpm
-    limits = tempo_limits(tier, period)
     start = (0, 3, None, (), None, None)   # lf, rf, last, recent, pin, pin_col
     states, prev_t = {start: 0.0}, None
 
     for r in sorted(events):
         cols = events[r]
-        t = r / 12.0 * period
+        t = tempo.t_of_beat(r / 12.0)
+        limits = tempo_limits(tier, tempo.period_at_beat(r / 12.0))
         gap = t - prev_t if prev_t is not None else 1.0
 
         # A release frees the pinned foot before this row is stepped.
@@ -870,7 +891,7 @@ def sanitise_holds(events):
     return {r: cols for r, cols in events.items() if cols}
 
 
-def emphasise_endings(events, bpm, beat0, tier, loud=None, seed=0):
+def emphasise_endings(events, tempo, tier, loud=None, seed=0):
     """Mark the end of a phrase with a hold or a jump.
 
     Real charts do this and this one did not: against 450 DDR charts a note
@@ -887,13 +908,11 @@ def emphasise_endings(events, bpm, beat0, tier, loud=None, seed=0):
     if tier.ending_scale <= 0:
         return events
     rng = np.random.default_rng(seed + 977)
-    period = 60.0 / bpm
     rows = sorted(events)
     steps = [r for r in rows if any(ch in "12" for ch in events[r].values())]
     nxt = dict(zip(steps, steps[1:]))
     # A jump needs at least the clearance the tier would demand anywhere else,
     # or it lands as a crowded jump under a different name.
-    jump_clear = max(tier.jump_rest * period, tier.jump_rest_secs, 0.30)
 
     open_cols = set()
     for r in rows:
@@ -918,6 +937,12 @@ def emphasise_endings(events, bpm, beat0, tier, loud=None, seed=0):
         col = singles[0]
         rest_rows = nxt[r] - r
         rest_beats = rest_rows / 12.0
+        # Beats times the local period, not a difference of two absolute
+        # times: the product is what the constant-tempo code computed, and
+        # this feeds a threshold test whose result steers the sampler.
+        rest_secs = rest_beats * tempo.period_at_beat(r / 12.0)
+        jump_clear = max(tier.jump_rest * tempo.period_at_beat(r / 12.0),
+                         tier.jump_rest_secs, 0.30)
         rate = next(((pj, ph) for th, pj, ph in ENDING_RATES
                      if rest_beats >= th), None)
         if rate is None:
@@ -931,7 +956,9 @@ def emphasise_endings(events, bpm, beat0, tier, loud=None, seed=0):
             # beat is the floor: most phrase endings here are followed by a
             # single beat of rest, which is exactly where DDR puts its short
             # holds, and a one-beat minimum rejected 86% of the candidates.
-            length = min(rest_rows - 3, 48)
+            # Same rule as assign_holds: land the release on the tier's grid.
+            step = tier.step_rows
+            length = min(((rest_rows - 1) // step) * step, 48)
             end = r + length
             # Do not hold into silence. The release has to land while the
             # music is still going, or the player is left standing on a panel
@@ -944,12 +971,62 @@ def emphasise_endings(events, bpm, beat0, tier, loud=None, seed=0):
                 events[r][col] = "2"
                 events.setdefault(end, {})[col] = "3"
                 continue
-        if u < ph + pj and tier.jumps > 0 and rest_beats * period >= jump_clear:
+        # On a beat, like every other jump. place() only ever considers rows
+        # with r % 12 == 0; this pass did not, so a phrase ending on an 8th
+        # could turn into an off-beat jump -- which reads as a mistake even
+        # when it is perfectly footable.
+        if (u < ph + pj and tier.jumps > 0 and rest_secs >= jump_clear
+                and r % 12 == 0):
             free = [p for p in range(4)
                     if p != col and p not in open_cols and p not in cols]
             if free:
                 events[r][int(rng.choice(free))] = "1"
     return events
+
+
+def space_jumps(events, tempo, tier):
+    """Give every jump room to be arrived at.
+
+    place() clears the ground *after* a jump (jump_rest) and nothing cleared
+    the approach, so a step an 8th before a jump was allowed everywhere --
+    40% of Medium jumps across the pack, some 163ms apart. emphasise_endings
+    made it worse by adding jumps chosen purely on the rest that follows.
+
+    What matters is whether a foot is already on one of the two panels. If
+    the preceding note shares a panel with the jump, one foot stays put and
+    only the other travels, which is comfortable; if it shares nothing, both
+    feet must arrive at once and the gap has to be a real one. A hold release
+    counts as a foot standing there, which is why a release into a jump 94ms
+    later was getting through.
+    """
+    rows = sorted(events)
+    # Rows a foot is standing on: a step, a hold head, or a hold release.
+    held = [r for r in rows
+            if any(ch in "123" for ch in events[r].values())]
+    prev_of = dict(zip(held[1:], held))
+    for r in held:
+        cols = events[r]
+        jump = sorted(c for c, ch in cols.items() if ch in "12")
+        if len(jump) < 2 or r not in prev_of:
+            continue
+        p = prev_of[r]
+        gap = tempo.t_of_beat(r / 12.0) - tempo.t_of_beat(p / 12.0)
+        clear = max(tier.jump_rest * tempo.period_at_beat(r / 12.0),
+                    tier.jump_rest_secs)
+        standing = {c for c, ch in events[p].items() if ch in "123"}
+        if set(jump) & standing:
+            continue                     # a foot is already on one panel
+        if gap >= clear:
+            continue
+        # Both feet would have to arrive together and there is no time.
+        # Demote rather than delete: keep the panel nearest what was just
+        # stepped, so the remaining note is the one the player was moving to.
+        anchor = min(standing) if standing else jump[0]
+        keep = min(jump, key=lambda c: dist(anchor, c))
+        for c in jump:
+            if c != keep:
+                del cols[c]
+    return {r: c for r, c in events.items() if c}
 
 
 def to_measures(events, measures):
@@ -976,7 +1053,7 @@ def to_measures(events, measures):
     return "\n,\n".join(out)
 
 
-def measure_chart(notes, bpm, beat0):
+def measure_chart(notes, tempo):
     """Feature-extract a rendered chart exactly as corpus.py does.
 
     Reading the chart back rather than reusing the numbers from generation
@@ -984,12 +1061,37 @@ def measure_chart(notes, bpm, beat0):
     as the ones it was trained on. Definitions drifting apart here would
     silently poison the rating.
     """
-    events = corpus.chart_events(notes, lambda b: beat0 + b * 60.0 / bpm)
+    events = corpus.chart_events(notes, tempo.t_of_beat)
     return corpus.features(events, 0)
 
 
-def generate(y, bpm, beat0, duration, sustains=(), sections=None, head=0.0,
-             starts_at=None, seed=0):  # noqa: C901
+def scaled_tiers(scale):
+    """Tier copies with their note grids coarsened or refined.
+
+    A tier's step_rows is a subdivision of the beat, so it assumes the song is
+    charted at the tempo a listener counts. When a song is written at twice
+    that -- because the felt pulse is half the notated one -- every tier lands
+    twice as many notes for the same music. Scaling the grid alongside the
+    tempo keeps the chart identical and only changes how it is notated: the
+    same steps, at the same moments, coloured as quarters instead of 8ths.
+
+    Copies, not the shared TIERS: those carry per-song state already and
+    mutating them would leak one song's settings into the next.
+    """
+    if scale == 1.0:
+        return TIERS
+    out = []
+    for t in TIERS:
+        c = copy.copy(t)
+        c.step_rows = max(1, int(round(t.step_rows * scale)))
+        if t.burst_rows:
+            c.burst_rows = max(1, int(round(t.burst_rows * scale)))
+        out.append(c)
+    return out
+
+
+def generate(y, tempo, duration, sustains=(), sections=None, head=0.0,
+             starts_at=None, grid_scale=1.0, seed=0):  # noqa: C901
     """Build every difficulty for one song.
 
     `starts_at` is the moment the song proper begins, on the source timeline;
@@ -997,31 +1099,31 @@ def generate(y, bpm, beat0, duration, sustains=(), sections=None, head=0.0,
     knows about silence -- a label sting or a spoken intro is perfectly loud
     and still has nothing to step to.
     """
-    grid = build_grid(y, bpm, beat0, duration)
+    grid = build_grid(y, tempo, duration)
     act = activity(grid)
-    src_map, _ = structure.analyse(y, bpm, beat0, grid["measures"])
+    src_map, _ = structure.analyse(y, tempo, grid["measures"])
     loud_per_measure = grid["loudness"].reshape(
         grid["measures"], ROWS_PER_MEASURE).max(axis=1)
     if sections:
-        sections = structure.resolve(sections, y, bpm, beat0,
+        sections = structure.resolve(sections, y, tempo,
                                      grid["measures"], head)
         section_mult, section_list = structure.explicit(
-            sections, bpm, beat0, grid["measures"], head)
+            sections, tempo, grid["measures"], head)
     else:
         section_mult, section_list = structure.sections(
-            y, bpm, beat0, grid["measures"], loud_per_measure, act)
+            y, tempo, grid["measures"], loud_per_measure, act)
     # Row rather than measure precision: a measure runs a couple of seconds,
     # which is long enough to leave notes inside a five-second label sting.
     start_row = 0
     if starts_at is not None:
         start_row = max(0, int(np.ceil(
-            (starts_at - head - beat0) / (60.0 / bpm) * (ROWS_PER_MEASURE / 4))))
+            tempo.beat_of_t(starts_at - head) * (ROWS_PER_MEASURE / 4))))
     bounds = set()
     for start, source, length in structure.spans(src_map):
         for m in (start, start + length, source, source + length):
             bounds.add(m * ROWS_PER_MEASURE)
     charts = []
-    for tier in TIERS:
+    for tier in scaled_tiers(grid_scale):
         rows = select(grid, tier, act, section_mult, start_row, src_map)
         path = place(rows, grid["times"], grid, tier,
                      sustains=sustains, bounds=bounds, seed=seed)
@@ -1033,20 +1135,22 @@ def generate(y, bpm, beat0, duration, sustains=(), sections=None, head=0.0,
         # sanitise_holds last of the three: either gate can strip a hold's
         # release and leave its head open.
         events = sanitise_holds(events)
-        events = fix_footing(events, bpm, tier)
+        events = fix_footing(events, tempo, tier)
         events = fix_run_starts(events, tier)
         # Last, so nothing downstream undoes it: fix_footing would see the new
         # jump as a stance to foot around, and fix_run_starts counts a hold
         # release as part of a run.
-        events = emphasise_endings(events, bpm, beat0, tier,
+        events = emphasise_endings(events, tempo, tier,
                                    grid["loudness"], seed)
+        # After emphasise_endings, which adds jumps of its own.
+        events = space_jumps(events, tempo, tier)
         notes = to_measures(events, grid["measures"])
         # Only heads count as notes; "3" is a hold release, not something the
         # player steps on.
         counts = np.array([sum(1 for ch in cols.values() if ch in "12")
                            for cols in events.values()])
 
-        feats = measure_chart(notes, bpm, beat0)
+        feats = measure_chart(notes, tempo)
         tier.meter = corpus.predict_meter(feats) if feats else 1
 
         stats = {"notes": int(counts.sum()),

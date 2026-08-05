@@ -16,13 +16,21 @@ from octave import resolve_octave
 ITG_SYNC_BIAS = 0.008
 
 
-# Tempo relations to test once the comb filter has settled. Halving and
-# doubling are the familiar ones; 3:2 and 2:3 are not, and they are what a
-# shuffle or a triplet-flavoured groove looks like to an autocorrelation --
-# the alias is perfectly self-consistent, it is just two thirds of the real
-# tempo. Two songs shipped that way (113.33 for a true 170, 99.95 for a true
-# 150) and both played off-beat for their whole length.
-RELATIONS = (1.0, 2.0, 0.5, 1.5, 2.0 / 3.0)
+# Tempo relations to test once the comb filter has settled, and how decisively
+# each must beat the base tempo to be adopted.
+#
+# 3:2 and 2:3 are the unfamiliar ones, and they are what a shuffle or a
+# triplet-flavoured groove looks like to an autocorrelation -- the alias is
+# perfectly self-consistent, just two thirds of the real tempo. Two songs
+# shipped that way (113.33 for a true 170, 99.95 for a true 150) and played
+# off-beat end to end. A 3:2 mistake rewrites the whole chart, so it must earn
+# its place.
+# Halving and doubling are cheap to accept: the two readings describe the same
+# pulse, so picking the better-fitting one costs nothing if it is wrong. A 3:2
+# is a different pulse entirely and a mistake there rewrites the whole chart,
+# so it has to earn it. Day And Night shipped at 184 where 92 fits 8 points
+# better -- its 8ths were 163ms, which is most of why it played as impossible.
+RELATIONS = {1.0: 0.0, 2.0: 0.05, 0.5: 0.05, 1.5: 0.15, 2.0 / 3.0: 0.15}
 BPM_RANGE = (55.0, 260.0)
 
 
@@ -36,7 +44,7 @@ def _grid_fit(env, times, strengths, cand):
     return (used / total, rb, rt0) if total else None
 
 
-def _best_relation(env, times, strengths, bpm, t0, margin=0.15):
+def _best_relation(env, times, strengths, bpm, t0):
     """Pick among related tempos by how well the onsets land on the grid.
 
     The comb filter cannot separate these -- every relation scores well on a
@@ -44,18 +52,19 @@ def _best_relation(env, times, strengths, bpm, t0, margin=0.15):
     of onsets falling on a 16th of the candidate: the true tempo caught 89%
     where its 2:3 alias caught 42%.
 
-    A relation is only adopted when it wins by `margin`, because the measure
-    is not neutral between them. Doubling the tempo halves the grid spacing
-    *and* the tolerance, so the two effects very nearly cancel and an exact
-    octave scores identically -- one song tied at 85% both ways, and breaking
-    that tie on residual alone silently doubled a tempo that was already
-    right. Only a decisive win means the comb filter actually misread it.
+    A relation is only adopted when it wins by its margin (see RELATIONS),
+    because the measure is not neutral between them. Doubling the tempo halves
+    the grid spacing *and* the tolerance, so the two effects very nearly cancel
+    and an exact octave often scores identically -- one song tied at 85% both
+    ways, and breaking that tie on residual alone silently doubled a tempo that
+    was already right. A tie therefore keeps the base; only a clear win moves
+    it.
     """
     base = _grid_fit(env, times, strengths, bpm)
     if base is None:
         return bpm, t0
     best = base
-    for mult in RELATIONS:
+    for mult, margin in RELATIONS.items():
         cand = bpm * mult
         if mult == 1.0 or not BPM_RANGE[0] <= cand <= BPM_RANGE[1]:
             continue

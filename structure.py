@@ -56,7 +56,7 @@ def bands(y, nbands=8):
     return out
 
 
-def measure_features(y, bpm, beat0, measures):
+def measure_features(y, tempo, measures):
     """One feature vector per phrase: chroma plus timbre, z-scored.
 
     Z-scoring each dimension across the song is what makes this usable.
@@ -68,13 +68,13 @@ def measure_features(y, bpm, beat0, measures):
     C = chroma(y)
     B = bands(y)
     F = np.hstack([C, B])
-    period = 60.0 / bpm
 
     per_measure = []
     for m in range(measures):
-        t0 = beat0 + m * 4 * period
+        t0 = tempo.t_of_beat(4 * m)
+        t1 = tempo.t_of_beat(4 * (m + 1))
         a = int(np.clip(t0 * FPS, 0, len(F) - 1))
-        b = int(np.clip((t0 + 4 * period) * FPS, a + 1, len(F)))
+        b = int(np.clip(t1 * FPS, a + 1, len(F)))
         per_measure.append(F[a:b].mean(axis=0))
     per_measure = np.array(per_measure)
     per_measure -= per_measure.mean(axis=0)
@@ -184,7 +184,7 @@ def _role(s):
     return r
 
 
-def resolve(spec, y, bpm, beat0, measures, head=0.0):
+def resolve(spec, y, tempo, measures, head=0.0):
     """Expand a bare role list into an explicit timed spec.
 
     'chorus, verse, verse' matches roles positionally against the detected
@@ -196,10 +196,9 @@ def resolve(spec, y, bpm, beat0, measures, head=0.0):
     if "=" in spec:
         return spec
     roles = [_role(r) for r in spec.split(",") if r.strip()]
-    feats = measure_features(y, bpm, beat0, measures)
+    feats = measure_features(y, tempo, measures)
     spans_ = list(zip(boundaries(feats)[:-1], boundaries(feats)[1:]))
-    period = 60.0 / bpm
-    starts = [beat0 + a * 4 * period + head for a, _ in spans_]
+    starts = [tempo.t_of_beat(4 * a) + head for a, _ in spans_]
 
     if len(roles) != len(spans_):
         listing = "  ".join(f"{i}:{int(t)//60}:{int(t)%60:02d}"
@@ -214,7 +213,7 @@ def resolve(spec, y, bpm, beat0, measures, head=0.0):
                      for t, r in zip(starts, roles))
 
 
-def explicit(spec, bpm, beat0, measures, head=0.0):
+def explicit(spec, tempo, measures, head=0.0):
     """Density multipliers from user-supplied section starts.
 
     Times are on the *source* timeline -- what the user reads off YouTube --
@@ -223,9 +222,8 @@ def explicit(spec, bpm, beat0, measures, head=0.0):
     enough: a measure runs well over a second.
     """
     marks = parse_sections(spec) if isinstance(spec, str) else sorted(spec)
-    period = 60.0 / bpm
     starts = [max(0, min(measures - 1,
-                         int(round((t - head - beat0) / (4 * period)))))
+                         int(round(tempo.beat_of_t(t - head) / 4))))
               for t, _ in marks]
 
     mult = np.ones(measures)
@@ -282,7 +280,7 @@ def boundaries(feats, kernel=8, snap=4, min_len=8):
     return sorted(picked)
 
 
-def sections(y, bpm, beat0, measures, loudness, activity,
+def sections(y, tempo, measures, loudness, activity,
              low=0.72, high=1.30):
     """Split the song into sections and score each one's intensity.
 
@@ -304,7 +302,7 @@ def sections(y, bpm, beat0, measures, loudness, activity,
     count rather than a fraction of bars, is the first thing to try if a song
     comes out ranked wrongly.
     """
-    feats = measure_features(y, bpm, beat0, measures)
+    feats = measure_features(y, tempo, measures)
     bnds = boundaries(feats)
 
     def norm(v):
@@ -346,9 +344,9 @@ def sections(y, bpm, beat0, measures, loudness, activity,
     return mult, out
 
 
-def analyse(y, bpm, beat0, measures, window=4):
+def analyse(y, tempo, measures, window=4):
     """Returns a per-measure map: measure -> measure it should copy."""
-    feats = measure_features(y, bpm, beat0, measures)
+    feats = measure_features(y, tempo, measures)
     return repeats(feats, window=window), feats
 
 

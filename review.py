@@ -6,6 +6,7 @@ re-derives footing from scratch, so a bug in the generator cannot hide here.
 """
 import re, sys
 import numpy as np
+from tempo import Tempo
 
 PANELS = {0: (0.0, 1.0), 1: (1.0, 0.0), 2: (1.0, 2.0), 3: (2.0, 1.0)}
 NAMES = "LDUR"
@@ -98,18 +99,18 @@ def foot_chart(events, held=None, beam=64):
     return d, f, x
 
 
-def run_starts(events, period):
+def run_starts(events, tempo):
     """(runs, off-beat starts) for maximal chains of 8th-or-faster notes.
 
     A run beginning between beats leaves the player nothing to sync the first
     step against; the pulse only shows up one note later.
     """
-    eighth = period / 2 + 1e-6
     runs = offbeat = 0
     i = 0
     while i < len(events):
         j = i
-        while j + 1 < len(events) and events[j + 1][0] - events[j][0] <= eighth:
+        while (j + 1 < len(events) and events[j + 1][0] - events[j][0]
+               <= tempo.period_at_beat(events[j][2]) / 2 + 1e-6):
             j += 1
         if j - i + 1 >= 3:
             runs += 1
@@ -138,8 +139,11 @@ def hold_pressure(events, spans):
 
 def parse(path):
     txt = open(path, encoding="utf-8").read().replace("\r", "")
-    bpm = float(re.search(r"#BPMS:0\.000=([\d.]+);", txt).group(1))
     offset = float(re.search(r"#OFFSET:(-?[\d.]+);", txt).group(1))
+    # A tempo map, or one segment. Read through Tempo rather than a regex for
+    # a single entry, or a song that drifts cannot be audited at all.
+    tempo = Tempo.parse_header(-offset + 0.008,
+                               re.search(r"#BPMS:([^;]*);", txt).group(1))
 
     charts = []
     for block in txt.split("#NOTEDATA:;")[1:]:
@@ -149,11 +153,10 @@ def parse(path):
         measures = [[l.strip() for l in m.strip().split("\n") if l.strip()]
                     for m in body.split(",")]
         charts.append((diff, meter, measures))
-    return bpm, offset, charts
+    return tempo, offset, charts
 
 
-def audit(bpm, offset, diff, meter, measures):
-    period = 60.0 / bpm
+def audit(tempo, offset, diff, meter, measures):
     problems = []
 
     events = []   # (time, [panels], beat)
@@ -179,8 +182,8 @@ def audit(bpm, offset, diff, meter, measures):
                         problems.append(
                             f"beat {beat:.2f} col {NAMES[c]}: hold end with no head")
                     else:
-                        hold_spans.append((-offset + open_hold[c] * period,
-                                           -offset + beat * period))
+                        hold_spans.append((tempo.t_of_beat(open_hold[c]),
+                                           tempo.t_of_beat(beat)))
                         del open_hold[c]
             down = frozenset(open_hold)
             for c, v in enumerate(line):
@@ -203,7 +206,7 @@ def audit(bpm, offset, diff, meter, measures):
                     f"{','.join(NAMES[c] for c in sorted(down))}")
             panels = [c for c, v in enumerate(line) if v in "12"]
             if panels:
-                events.append((-offset + beat * period, panels, beat))
+                events.append((tempo.t_of_beat(beat), panels, beat))
                 pinned_at.append(down)
     for c, b in open_hold.items():
         problems.append(f"col {NAMES[c]}: hold from beat {b:.2f} never ends")
@@ -227,9 +230,11 @@ def audit(bpm, offset, diff, meter, measures):
     # A fixed window would count harmless quarters as jacks at 138 BPM and
     # miss real ones at 90.
     singles = [(t, p[0]) for t, p, _ in events if len(p) == 1]
+    sbeats = [b for _, p, b in events if len(p) == 1]
     jacks = sum(1 for i in range(1, len(singles))
                 if singles[i][1] == singles[i - 1][1]
-                and singles[i][0] - singles[i - 1][0] < 0.75 * period)
+                and singles[i][0] - singles[i - 1][0]
+                < 0.75 * tempo.period_at_beat(sbeats[i]))
 
     # Foot the chart the way a player would: search for the assignment that
     # minimises double-steps first, crossovers second. Strict alternation
@@ -237,7 +242,7 @@ def audit(bpm, offset, diff, meter, measures):
     # would actually take.
     best_d, best_fast, best_x = foot_chart([(t, p) for t, p, _ in events],
                                            pinned_at)
-    nruns, offbeat_runs = run_starts(events, period)
+    nruns, offbeat_runs = run_starts(events, tempo)
     pressure = hold_pressure(events, hold_spans)
 
     # Panel balance. A chart can be perfectly comfortable and still be junk if
@@ -300,16 +305,16 @@ def audit(bpm, offset, diff, meter, measures):
 
 
 def main(path):
-    bpm, offset, charts = parse(path)
+    tempo, offset, charts = parse(path)
     print(f"\n=== {path}")
-    print(f"    {bpm} BPM, #OFFSET:{offset}")
+    print(f"    {tempo.header()} BPM, #OFFSET:{offset}")
     print(f"    {'chart':<10} {'mtr':>3} {'notes':>6} {'jump':>5} {'hold':>5} "
           f"{'nps':>5} {'peak':>5} {'jack%':>6} {'dbl%':>6} {'fast':>5} "
           f"{'cross%':>7} {'tight':>6} {'run@8th':>8} {'hold-gap':>9} "
           f"{'bal':>5} {'idiom':>6}")
     allprobs = []
     for diff, meter, measures in charts:
-        a = audit(bpm, offset, diff, meter, measures)
+        a = audit(tempo, offset, diff, meter, measures)
         allprobs += a["problems"]
         if not a["notes"]:
             print(f"    {diff:<10} {meter:>3}  (empty)")

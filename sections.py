@@ -15,7 +15,8 @@ than this changes nothing.
 import argparse, os, re
 import numpy as np
 
-import chart, structure
+import chart, structure, timing
+from tempo import Tempo
 from analyze import decode, SR
 
 SONGS_ROOT = "/home/inggo/itgmania/Songs"
@@ -52,10 +53,11 @@ def main():
     if not os.path.exists(ssc):
         raise SystemExit(f"no song.ssc in {outdir}")
     txt = open(ssc, encoding="utf-8").read().replace("\r", "")
-    bpm = float(re.search(r"#BPMS:0\.000=([\d.]+);", txt).group(1))
     offset = float(re.search(r"#OFFSET:(-?[\d.]+);", txt).group(1))
-    beat0 = -offset + 0.008
-    period = 60.0 / bpm
+    # Through Tempo, not a regex for one entry: a song with a tempo map has
+    # several, and this crashed outright on the first one that did.
+    tempo = Tempo.parse_header(-offset + timing.ITG_SYNC_BIAS,
+                               re.search(r"#BPMS:([^;]*);", txt).group(1))
     hm = re.search(r"^// stepgen-head: ([\d.]+)$", txt, re.M)
     head = float(hm.group(1)) if hm else 0.0
 
@@ -66,28 +68,30 @@ def main():
     step(f"{a.title}: reading audio")
     y = decode(os.path.join(outdir, "song.ogg"))
     step(f" ({len(y)/SR:.0f}s)... onsets")
-    grid = chart.build_grid(y, bpm, beat0, len(y) / SR)
+    grid = chart.build_grid(y, tempo, len(y) / SR)
     M = grid["measures"]
     act = chart.activity(grid)
     loud = grid["loudness"].reshape(M, chart.ROWS_PER_MEASURE).max(axis=1)
     step("... sections")
-    _, secs = structure.sections(y, bpm, beat0, M, loud, act)
+    _, secs = structure.sections(y, tempo, M, loud, act)
     step("... done\n")
 
-    print(f"\n{a.title}  --  {bpm:.2f} BPM, {M} measures, "
-          f"1 measure = {4*period:.2f}s")
+    bars = tempo.t_of_beat(4) - tempo.t_of_beat(0)
+    print(f"\n{a.title}  --  {tempo.header()} BPM, {M} measures, "
+          f"1 measure = {bars:.2f}s"
+          + ("" if tempo.constant else "  (at the opening tempo)"))
     if head:
         print(f"  ({head:.2f}s of silence trimmed from the front; 'source' "
               f"is the original video's clock)")
     print()
-    print(f"  {'#':>2} {'source':>7} {'in game':>8} {'len':>6} {'loud':>6} "
+    print(f"  {'#':>2} {'bar':>5} {'source':>7} {'in game':>8} {'len':>6} {'loud':>6} "
           f"{'busy':>6} {'recurs':>7}  guess")
     print("  " + "-" * 62)
 
     guesses = []
     for i, s in enumerate(secs):
-        st = beat0 + s["start"] * 4 * period
-        ln = (s["end"] - s["start"]) * 4 * period
+        st = tempo.t_of_beat(4 * s["start"])
+        ln = tempo.t_of_beat(4 * s["end"]) - st
         db = loud[s["start"]:s["end"]].mean()
         bz = act[s["start"]:s["end"]].mean()
         rc = int(s["repeat"])
@@ -106,7 +110,7 @@ def main():
         else:
             g = "verse"
         guesses.append((st + head, g))
-        print(f"  {i:>2} {mmss(st+head):>7} {mmss(st):>8} {ln:5.0f}s "
+        print(f"  {i:>2} {s['start']:>5} {mmss(st+head):>7} {mmss(st):>8} {ln:5.0f}s "
               f"{db:6.1f} {bz:6.2f} {rc:>7}  {g}")
 
     # Emitted on the source clock, which is what --sections expects.

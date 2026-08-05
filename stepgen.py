@@ -13,7 +13,8 @@ import numpy as np
 
 from analyze import decode, onset_envelope, SR
 from drift import pick_onsets
-import timing, chart, holds, assets
+import timing, chart, holds, assets, diagnose
+from tempo import Tempo
 
 SONGS_ROOT = "/home/inggo/itgmania/Songs"
 CACHE = os.path.expanduser("~/.itgmania/Cache/Songs")
@@ -41,7 +42,7 @@ SSC_HEADER = """#VERSION:0.83;
 #SAMPLESTART:{samplestart:.3f};
 #SAMPLELENGTH:{samplelength:.3f};
 #SELECTABLE:YES;
-#BPMS:0.000={bpm:.4f};
+#BPMS:{bpms};
 #STOPS:;
 #DELAYS:;
 #WARPS:;
@@ -84,6 +85,29 @@ def parse_time(s):
         return sum(float(p) * 60 ** i for i, p in enumerate(reversed(parts)))
     except ValueError:
         raise SystemExit(f"could not read a time from {s!r} (try 2:22 or 142)")
+
+
+def parse_bpms(spec):
+    """'0:00=150, 0:44=147.9' -> [(seconds, bpm), ...] on the source clock."""
+    if not spec:
+        return None
+    out = []
+    for item in spec.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        if "=" not in item:
+            raise SystemExit(f"tempo mark {item!r} needs a BPM, e.g. 0:44=147.9")
+        t, v = item.split("=", 1)
+        try:
+            out.append((parse_time(t), float(v)))
+        except ValueError:
+            raise SystemExit(f"could not read a BPM from {v!r}")
+    if not out:
+        return None
+    if min(t for t, _ in out) > 0:
+        raise SystemExit("the first tempo mark must be at 0:00")
+    return sorted(out)
 
 
 def safe_name(s):
@@ -143,7 +167,8 @@ def clear_cache(pack, song):
 def build(audio_src, outdir, title, artist, *, bpm_hint=None, video_src=None,
           art_src=None, titletranslit="", artisttranslit="", credit="stepgen",
           lead_in=1.2, tail=2.0, cut=None, sections=None, starts_at=None,
-          source=None, normalize=True, quiet=False):
+          source=None, bpms=None, grid_scale=1.0, normalize=True,
+          quiet=False):
     os.makedirs(outdir, exist_ok=True)
     log = (lambda *a: None) if quiet else print
 
@@ -225,22 +250,31 @@ def build(audio_src, outdir, title, artist, *, bpm_hint=None, video_src=None,
     beat0 = enc["beat0"]
     log(f"    beat 0 moved {shift:+.1f}ms by encoding; using the encoded value")
 
+    # A tempo map, or a single segment when the song holds one tempo -- the
+    # one-segment case reproduces the old constant-period arithmetic exactly.
+    if bpms:
+        tempo = Tempo.from_times(beat0, [(t - head, v) for t, v in bpms])
+        log(f"    tempo map: {tempo.header()}")
+    else:
+        tempo = Tempo(beat0, [(0.0, bpm)])
+
     log("  charts...")
     yt = decode(os.path.join(outdir, music))
     env = onset_envelope(yt)
     onsets, _ = pick_onsets(env)
-    sustains = holds.find(yt, onsets, env, bpm, beat0)
-    grid, charts = chart.generate(yt, bpm, beat0, chart_dur,
+    sustains = holds.find(yt, onsets, env, tempo)
+    grid, charts = chart.generate(yt, tempo, chart_dur,
                                   sustains=sustains, sections=sections,
-                                  head=head, starts_at=starts_at)
+                                  head=head, starts_at=starts_at,
+                                  grid_scale=grid_scale)
 
-    samplestart = beat0 + int(grid["measures"] * 0.35) * 4 * period
+    samplestart = tempo.t_of_beat(int(grid["measures"] * 0.35) * 4)
     ssc = SSC_HEADER.format(
         title=title, artist=artist, titletranslit=titletranslit,
         artisttranslit=artisttranslit, credit=credit, music=music,
         banner=art.get("banner", ""), background=art.get("bg", ""),
         jacket=art.get("jacket", ""), offset=enc["offset"],
-        samplestart=samplestart, samplelength=30.0, bpm=bpm,
+        samplestart=samplestart, samplelength=30.0, bpms=tempo.header(),
         bgchanges=bgchanges)
     # Seconds trimmed off the front. Recorded so section times can be given
     # on the source timeline -- what you read off YouTube -- rather than the
@@ -261,6 +295,7 @@ def build(audio_src, outdir, title, artist, *, bpm_hint=None, video_src=None,
                                   credit=credit, notes=notes)
     with open(os.path.join(outdir, "song.ssc"), "w", encoding="utf-8") as f:
         f.write(ssc)
+    stamp_diagnostics(outdir, yt)
 
     pack = os.path.basename(os.path.dirname(outdir))
     cleared = clear_cache(pack, os.path.basename(outdir))
@@ -318,8 +353,28 @@ def renormalize(outdir, quiet=False):
         f"{float(after['input_tp']):+.1f} dBTP)")
 
 
+def stamp_diagnostics(outdir, y=None, log=print):
+    """Record what the checks found, and say what to do about it.
+
+    The numbers go into the .ssc so a song carries its own health with it --
+    `grep stepgen-` across a pack then answers "which of these need looking
+    at" without re-analysing anything.
+    """
+    phase, fitq = diagnose.report(outdir, y, log)
+    if phase is None:
+        return
+    path = os.path.join(outdir, "song.ssc")
+    txt = open(path, encoding="utf-8").read()
+    head, sep, rest = txt.partition("\n//---------------")
+    head = re.sub(r"^// stepgen-(barphase|fit): .*\n?", "", head, flags=re.M)
+    head = head.rstrip() + (f"\n// stepgen-barphase: {phase:.2f}"
+                            f"\n// stepgen-fit: {fitq:.2f}\n")
+    open(path, "w", encoding="utf-8").write(head + sep + rest)
+
+
 def rechart(outdir, sections=None, starts_at=None, source=None,
-            bpm_hint=None, quiet=False):
+            bpm_hint=None, bpms=None, cut=None, shift=None,
+            grid_scale=None, quiet=False):
     """Regenerate only the charts, reusing everything already in the folder.
 
     Skips the download, transcode, artwork and video re-encode -- all of
@@ -333,10 +388,10 @@ def rechart(outdir, sections=None, starts_at=None, source=None,
         raise SystemExit(f"no song.ssc in {outdir}")
     txt = open(path, encoding="utf-8").read().replace("\r", "")
 
-    bpm = float(re.search(r"#BPMS:0\.000=([\d.]+);", txt).group(1))
+    # Only the offset is needed up front; the tempo, which may be a whole
+    # map, is parsed below by Tempo.parse_header.
     offset = float(re.search(r"#OFFSET:(-?[\d.]+);", txt).group(1))
     beat0 = -offset + timing.ITG_SYNC_BIAS
-    period = 60.0 / bpm
 
     header = txt.split("#NOTEDATA:;")[0]
     header = header.rsplit("//---------------", 1)[0].rstrip() + "\n"
@@ -367,6 +422,13 @@ def rechart(outdir, sections=None, starts_at=None, source=None,
                     header, flags=re.M).rstrip() + "\n"
     hm = re.search(r"^// stepgen-head: ([\d.]+)$", txt, re.M)
     head = float(hm.group(1)) if hm else 0.0
+    if grid_scale is None:
+        m = re.search(r"^// stepgen-gridscale: ([\d.]+)$", txt, re.M)
+        grid_scale = float(m.group(1)) if m else 1.0
+    header = re.sub(r"^// stepgen-gridscale: .*\n?", "", header, flags=re.M)
+    header = header.rstrip() + "\n"
+    if grid_scale != 1.0:
+        header += f"// stepgen-gridscale: {grid_scale:g}\n"
 
     # Measure count from the existing chart, so a --cut survives the rebuild.
     body = txt.split("#NOTES:")[1].split(";")[0]
@@ -374,32 +436,77 @@ def rechart(outdir, sections=None, starts_at=None, source=None,
 
     music = os.path.join(outdir, "song.ogg")
 
-    if bpm_hint:
-        # Re-derive the tempo, and with it beat 0, from the shipped audio.
-        # Without this a wrong tempo octave could only be corrected by
-        # rebuilding from source, which means having the source. Measured on
-        # song.ogg rather than on anything upstream, so the result is in step
-        # with the file the chart will actually play against.
-        end = beat0 + measures * 4 * period      # where the chart stops today
-        enc = timing.resolve(music, bpm_hint)
-        bpm, offset = enc["bpm"], enc["offset"]
-        beat0, period = -offset + timing.ITG_SYNC_BIAS, 60.0 / bpm
+    # Whatever the file already says, including a map written earlier.
+    raw = re.search(r"#BPMS:([^;]*);", txt).group(1)
+    tempo = Tempo.parse_header(beat0, raw)
+    end = tempo.t_of_beat(measures * 4)          # where the chart stops today
+    if cut is not None:
+        # Moves the end of the chart, in either direction. Extending matters
+        # as much as trimming: the audio already runs past the chart whenever
+        # the build stopped early, and without this the only way to recover
+        # those bars is a rebuild from a source that may be long gone. Clamped
+        # to the audio in decode() below, so an over-long --cut is harmless.
+        end = cut - head
+
+    if bpm_hint or bpms:
+        # Re-derive beat 0 from the shipped audio. Without this a wrong tempo
+        # octave could only be corrected by rebuilding from source, which
+        # means still having the source. Measured on song.ogg rather than
+        # anything upstream, so the result is in step with the file the chart
+        # will actually play against.
+        seed = bpm_hint or bpms[0][1]
+        # Whole beats of bar phase already applied by an earlier --shift.
+        # timing.resolve returns beat 0 within the first beat of the file, so
+        # re-deriving it here silently threw the shift away and put the bars
+        # back where they started.
+        prev = tempo.period_at_beat(0)
+        kept = int(round((beat0 - beat0 % prev) / prev))
+        enc = timing.resolve(music, seed)
+        beat0 = enc["beat0"] + kept * (60.0 / enc["bpm"])
+        offset = -(beat0 - timing.ITG_SYNC_BIAS)
+        if kept:
+            log(f"  keeping the {kept:+d} beat bar shift already applied")
+        tempo = (Tempo.from_times(beat0, [(t - head, v) for t, v in bpms])
+                 if bpms else Tempo(beat0, [(0.0, enc["bpm"])]))
         # Keep the same end time so a --cut decided earlier still holds.
-        measures = max(1, int((end - beat0) / (4 * period)))
-        header = re.sub(r"#BPMS:0\.000=[\d.]+;", f"#BPMS:0.000={bpm:.4f};",
-                        header)
+        measures = max(1, int(tempo.beat_of_t(end) // 4))
+        header = re.sub(r"#BPMS:[^;]*;", f"#BPMS:{tempo.header()};", header)
         header = re.sub(r"#OFFSET:-?[\d.]+;", f"#OFFSET:{offset:.4f};", header)
-        log(f"  re-timed to {bpm:.4f} BPM  #OFFSET:{offset:.4f}  "
+        log(f"  re-timed: #BPMS:{tempo.header()}  #OFFSET:{offset:.4f}  "
             f"{measures} measures")
 
+    if shift:
+        # Move the barlines without moving a single note.
+        #
+        # timing.resolve pins the beat phase (beat0 = t0 % period) but says
+        # nothing about which beat is the musical *downbeat*, so bar 1 lands
+        # wherever the file happened to start -- across this pack the first
+        # note sits 1.5 to 3 beats before a barline. Shifting beat 0 by a whole
+        # number of beats renumbers the bars while the grid maps exactly onto
+        # itself, so every note stays on the same audio. Fractions are allowed
+        # but only whole beats are guaranteed to leave the notes untouched.
+        #
+        # Tempo changes are re-anchored by absolute time so the map keeps its
+        # shape against the music rather than sliding with the grid.
+        at = [(tempo.t_of_beat(b), v) for b, v in tempo.segments]
+        beat0 = beat0 + shift * tempo.period_at_beat(0)
+        offset = -(beat0 - timing.ITG_SYNC_BIAS)
+        tempo = (Tempo.from_times(beat0, at) if len(at) > 1
+                 else Tempo(beat0, [(0.0, at[0][1])]))
+        header = re.sub(r"#BPMS:[^;]*;", f"#BPMS:{tempo.header()};", header)
+        header = re.sub(r"#OFFSET:-?[\d.]+;", f"#OFFSET:{offset:.4f};", header)
+        log(f"  bars shifted {shift:+g} beat -> #OFFSET:{offset:.4f}")
+
     y = decode(music)
+    end = min(end, len(y) / SR)
+    measures = max(1, int(tempo.beat_of_t(end) // 4))
     env = onset_envelope(y)
     onsets, _ = pick_onsets(env)
-    sustains = holds.find(y, onsets, env, bpm, beat0)
-    grid, charts = chart.generate(y, bpm, beat0,
-                                  beat0 + measures * 4 * period,
+    sustains = holds.find(y, onsets, env, tempo)
+    grid, charts = chart.generate(y, tempo, end,
                                   sustains=sustains, sections=sections,
-                                  head=head, starts_at=starts_at)
+                                  head=head, starts_at=starts_at,
+                                  grid_scale=grid_scale)
 
     out = header
     if source:
@@ -414,11 +521,12 @@ def rechart(outdir, sections=None, starts_at=None, source=None,
                                   credit=credit, notes=notes)
     with open(path, "w", encoding="utf-8") as fh:
         fh.write(out)
+    stamp_diagnostics(outdir, y)
 
     pack = os.path.basename(os.path.dirname(outdir))
     cleared = clear_cache(pack, os.path.basename(outdir))
-    log(f"  {bpm:.4f} BPM  #OFFSET:{offset:.4f}  {grid['measures']} measures  "
-        f"({len(sustains)} sustains)")
+    log(f"  #BPMS:{tempo.header()}  #OFFSET:{offset:.4f}  "
+        f"{grid['measures']} measures  ({len(sustains)} sustains)")
     log(f"  cache entry {'cleared' if cleared else 'not present'}")
     for tier, _, s in charts:
         log(f"    {tier.name:<10} meter {tier.meter:>2}  "
@@ -467,6 +575,21 @@ def main():
                          "Nothing is charted before it -- for a label sting, "
                          "a spoken intro or any lead-in that is audible but "
                          "has nothing to step to")
+    ap.add_argument("--bpms", default=None,
+                    help='tempo map for a song that drifts or changes, e.g. '
+                         '"0:00=150, 0:44=147.9, 1:03=148". Times are on the '
+                         'source timeline like --cut and --sections. Use '
+                         'tap.py on each section to find the values')
+    ap.add_argument("--grid-scale", type=float, default=None,
+                    help="scale every difficulty's note grid. Use 2 alongside "
+                         "a doubled --bpm-hint when a song's felt pulse is "
+                         "half its notated tempo: the chart stays identical, "
+                         "the notes are simply coloured as quarters not 8ths")
+    ap.add_argument("--shift", type=float, default=None,
+                    help="move the barlines by this many beats without moving "
+                         "any note; use when the first step lands before the "
+                         "bar instead of on it. Whole numbers only, unless you "
+                         "want the notes to move too")
     ap.add_argument("--source", default=None,
                     help="record where the audio came from (a URL or note). "
                          "Stored as a comment in song.ssc, which the game "
@@ -494,7 +617,9 @@ def main():
         # An empty --starts-at clears a stored one; -1 is the sentinel for
         # "cleared" so None can keep meaning "not supplied".
         rechart(outdir, sections=args.sections, source=args.source,
-                bpm_hint=args.bpm_hint,
+                bpm_hint=args.bpm_hint, bpms=parse_bpms(args.bpms),
+                cut=parse_time(args.cut) if args.cut else None,
+                shift=args.shift, grid_scale=args.grid_scale,
                 starts_at=(None if args.starts_at is None else
                            (-1.0 if args.starts_at == "" else
                             parse_time(args.starts_at))))
@@ -521,7 +646,7 @@ def main():
               cut=parse_time(args.cut) if args.cut else None,
               sections=args.sections,
               starts_at=parse_time(args.starts_at) if args.starts_at else None,
-              source=args.source or args.url,
+              source=args.source or args.url, bpms=parse_bpms(args.bpms),
               titletranslit=args.titletranslit,
               artisttranslit=args.artisttranslit)
     finally:
