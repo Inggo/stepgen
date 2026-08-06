@@ -9,8 +9,9 @@ import os, re, sys, random
 import numpy as np
 from analyze import decode, onset_envelope, refine
 from drift import pick_onsets, fit
+import paths
 
-ROOT = "/home/inggo/itgmania/Songs"
+ROOT = paths.songs_root()
 
 
 def parse(path):

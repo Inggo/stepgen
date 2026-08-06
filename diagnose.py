@@ -16,8 +16,9 @@ import timing
 from tempo import Tempo
 from analyze import decode, onset_envelope, SR
 from drift import pick_onsets, fit
+import paths
 
-SONGS_ROOT = "/home/inggo/itgmania/Songs"
+SONGS_ROOT = paths.songs_root()
 
 # Below this share of onsets landing on the grid, the tempo is suspect. Healthy
 # songs in this library sit at 85-96%; the two that were genuinely in the wrong

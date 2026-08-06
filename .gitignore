@@ -7,3 +7,8 @@ click_*.wav
 # Raw corpus dump; regenerate with `python3 corpus.py scan`. The distilled
 # models it produces (meter_model.json, ngram_model.json) are committed.
 corpus.json
+
+# Local machine configuration: where ITGMania is, where the tools are.
+# Everything in it has an environment-variable equivalent, and the common
+# case needs neither -- see paths.py.
+stepgen.json

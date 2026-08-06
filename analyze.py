@@ -7,6 +7,7 @@ for coarse tempo -> comb-filter fit over (bpm, phase) for precise tempo+offset.
 import subprocess, sys, json
 import numpy as np
 from scipy.ndimage import maximum_filter1d, uniform_filter1d
+import paths
 
 SR = 22050
 NFFT = 2048
@@ -26,7 +27,7 @@ def decode(path):
     # reads stdin for interactive keypresses; inheriting a live terminal lets
     # it consume input or take SIGTTIN and stop dead, which looks exactly
     # like a hang. It never reproduces under a harness that redirects stdin.
-    cmd = ["ffmpeg", "-nostdin", "-v", "error", "-i", path,
+    cmd = [paths.tool("ffmpeg"), "-nostdin", "-v", "error", "-i", path,
            "-f", "f32le", "-ac", "1", "-ar", str(SR), "-"]
     raw = subprocess.run(cmd, capture_output=True, check=True,
                          stdin=subprocess.DEVNULL).stdout

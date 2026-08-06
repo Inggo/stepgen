@@ -13,8 +13,9 @@ listener resolves in seconds what the autocorrelation cannot resolve at all.
 """
 import argparse, os, re, subprocess, sys, time
 import numpy as np
+import paths
 
-SONGS_ROOT = "/home/inggo/itgmania/Songs"
+SONGS_ROOT = paths.songs_root()
 
 
 def main():
@@ -41,7 +42,7 @@ def main():
 
     # stdin=DEVNULL so ffplay cannot swallow the keystrokes meant for us.
     play = subprocess.Popen(
-        ["ffplay", "-autoexit", "-nodisp", "-loglevel", "quiet",
+        [paths.tool("ffplay"), "-autoexit", "-nodisp", "-loglevel", "quiet",
          "-ss", str(a.start), music],
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

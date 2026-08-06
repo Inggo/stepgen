@@ -15,8 +15,9 @@ Usage:
 import argparse, json, os, re, sys
 from collections import Counter, defaultdict
 import numpy as np
+import paths
 
-SONGS = "/home/inggo/itgmania/Songs"
+SONGS = paths.songs_root()
 CACHE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "corpus.json")
 
 # Only learn from official DDR packs.
@@ -224,7 +225,7 @@ def scan(root, out_path, packs=PACKS):
             grams.update(ngrams(events))
 
     print(f"{len(rows)} usable dance-single charts ({skipped} skipped)")
-    with open(out_path, "w") as fh:
+    with open(out_path, "w", encoding="utf-8") as fh:
         json.dump({"charts": rows,
                    "ngrams": [[list(k[0]), k[1], v] for k, v in grams.items()]},
                   fh)
@@ -258,7 +259,7 @@ def fit_meter(charts=None):
 
 def save_meter_model(path=MODEL):
     w, q = fit_meter()
-    with open(path, "w") as fh:
+    with open(path, "w", encoding="utf-8") as fh:
         json.dump({"features": METER_FEATURES, "coef": list(w),
                    "quality": q}, fh, indent=2)
     print(f"wrote {path}")
@@ -284,7 +285,7 @@ def save_ngram_model(path=NGRAM_MODEL):
     of the repository.
     """
     grams = load()[1]
-    with open(path, "w") as fh:
+    with open(path, "w", encoding="utf-8") as fh:
         json.dump([[list(k[0]), k[1], v] for k, v in sorted(grams.items())], fh)
     print(f"wrote {path} ({os.path.getsize(path)} bytes, {len(grams)} entries)")
 
@@ -325,7 +326,7 @@ def ngram_model(grams=None, min_count=40):
 def get_ngram_model(path=NGRAM_MODEL):
     global _ngram
     if _ngram is None:
-        with open(path) as fh:
+        with open(path, encoding="utf-8") as fh:
             grams = Counter({(tuple(a), b): v for a, b, v in json.load(fh)})
         _ngram = ngram_model(grams)
     return _ngram
@@ -338,14 +339,14 @@ def predict_meter(feats, path=MODEL):
     """Meter from measured density, fitted against hand-rated charts."""
     global _model
     if _model is None:
-        with open(path) as fh:
+        with open(path, encoding="utf-8") as fh:
             _model = json.load(fh)
     v = sum(a * b for a, b in zip(_model["coef"], meter_vector(feats)))
     return int(np.clip(round(v), 1, 20))
 
 
 def load(path=CACHE):
-    with open(path) as fh:
+    with open(path, encoding="utf-8") as fh:
         d = json.load(fh)
     grams = Counter({(tuple(a), b): v for a, b, v in d["ngrams"]})
     return d["charts"], grams

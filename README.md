@@ -167,6 +167,59 @@ If only a late section is bad, `--cut` before it. If only the opening is,
 `--starts-at` after it. If it is the whole song, it needs a different source
 or a different song.
 
+## Installing, and where things are
+
+```bash
+pip install -e .          # numpy, scipy, pillow
+```
+
+`ffmpeg` and `yt-dlp` are separate — they are programs, not libraries. On
+Debian: `apt install ffmpeg` and `pip install yt-dlp`. On Windows neither lands
+on `PATH` by default, so either put them there or point at them (below).
+
+Nothing needs configuring if the generator sits inside the ITGMania folder,
+which is the layout this assumes: `paths.py` looks for the folder with `Songs/`
+in it, starting with this repository's parent. To check what it resolved:
+
+```bash
+python3 paths.py
+```
+
+Override any of it with an environment variable, or a `stepgen.json` beside the
+modules (gitignored). Environment wins:
+
+| variable | `stepgen.json` key | what |
+|---|---|---|
+| `STEPGEN_ITG_ROOT` | `itg_root` | the folder containing `Songs/` |
+| `STEPGEN_SONGS` | `songs` | song folders, if not `<root>/Songs` |
+| `STEPGEN_CACHE` | `cache` | ITGMania's parsed-song cache |
+| `STEPGEN_FFMPEG` | `ffmpeg` | full path to the binary |
+| `STEPGEN_YT_DLP` | `yt-dlp` | ditto |
+
+A portable install keeps `Songs/` and `Cache/` under one root and needs only
+`STEPGEN_ITG_ROOT`. A packaged Linux install splits them — songs wherever they
+were unpacked, cache under `~/.itgmania` — and that split is detected
+automatically, because failing to drop the cache entry makes a rebuild look
+like it did nothing.
+
+### Calling it from something other than a terminal
+
+`build()` and `rechart()` take an optional `progress=` (see `progress.py`) that
+reports stages and takes a cancellation callback. Passing one also captures the
+log lines as events instead of printing them, so the terminal output is
+unchanged when you don't:
+
+```python
+import stepgen, progress
+p = progress.Progress(on_event=print, should_cancel=stop_button.is_set)
+stepgen.rechart(outdir, progress=p)
+```
+
+Bad input raises `StepgenError` (`errors.py`) rather than `SystemExit`, so a
+worker thread can tell "that URL did not work" from a crash. `diagnose.suggest()`
+and `review.audit()` already return structured data; only their `report()` and
+`main()` wrappers format for a terminal.
+
 ## Usage
 
 ```bash

@@ -6,6 +6,7 @@ version puts the accent on the musical "one" is the correct tempo octave.
 """
 import subprocess, sys
 import numpy as np
+import paths
 
 SR = 44100
 
@@ -18,7 +19,7 @@ def click(freq, dur=0.045, amp=0.5):
 
 def build(path, bpm, beat0, start, length, out, beats_per_bar=4):
     raw = subprocess.run(
-        ["ffmpeg", "-nostdin", "-v", "error", "-ss", str(start),
+        [paths.tool("ffmpeg"), "-nostdin", "-v", "error", "-ss", str(start),
          "-t", str(length), "-i", path,
          "-f", "f32le", "-ac", "1", "-ar", str(SR), "-"],
         capture_output=True, check=True, stdin=subprocess.DEVNULL).stdout
@@ -44,7 +45,7 @@ def build(path, bpm, beat0, start, length, out, beats_per_bar=4):
 
     y = np.clip(y, -1.0, 1.0)
     subprocess.run(
-        ["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "f32le", "-ac", "1",
+        [paths.tool("ffmpeg"), "-nostdin", "-v", "error", "-y", "-f", "f32le", "-ac", "1",
          "-ar", str(SR), "-i", "-", out],
         input=y.astype(np.float32).tobytes(), check=True)
     print(f"  wrote {out}  ({bpm:.2f} BPM, {beats_per_bar} beats/bar, "

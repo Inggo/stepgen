@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "stepgen"
+version = "0.1.0"
+description = "Generate ITGMania/StepMania song folders from audio"
+requires-python = ">=3.9"
+# Everything else is stdlib. These three all ship Windows wheels, so a plain
+# `pip install -e .` is the whole setup on either platform.
+dependencies = ["numpy>=1.21", "scipy>=1.7", "pillow>=9.0"]
+
+[project.optional-dependencies]
+# yt-dlp is only needed to build from a URL, and is often installed by the
+# system package manager instead -- see paths.tool().
+download = ["yt-dlp"]
+
+[project.scripts]
+stepgen = "stepgen:cli"
+
+[tool.setuptools]
+py-modules = ["analyze", "assets", "bands", "calib", "chart", "click",
+              "corpus", "diagnose", "drift", "errors", "holds", "octave",
+              "paths", "progress", "quant", "review", "sections", "stepgen",
+              "structure", "tap", "tempo", "timing", "validate"]

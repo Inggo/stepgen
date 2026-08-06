@@ -12,6 +12,7 @@ harmony and melody while ignoring timbre and mix changes.
 import numpy as np
 from scipy.ndimage import uniform_filter1d
 from analyze import decode, SR
+from errors import StepgenError
 
 NFFT = 4096
 HOP = 1024
@@ -166,11 +167,11 @@ def parse_sections(spec):
         if not item:
             continue
         if "=" not in item:
-            raise SystemExit(f"section {item!r} needs a role, e.g. 1:23=chorus")
+            raise StepgenError(f"section {item!r} needs a role, e.g. 1:23=chorus")
         t, role = item.split("=", 1)
         role = role.strip().lower().replace("-", "").replace(" ", "")
         if role not in ROLE_DENSITY:
-            raise SystemExit(f"unknown role {role!r}; known: "
+            raise StepgenError(f"unknown role {role!r}; known: "
                              + ", ".join(sorted(set(ROLE_DENSITY))))
         out.append((parse_time(t), role))
     return sorted(out)
@@ -179,7 +180,7 @@ def parse_sections(spec):
 def _role(s):
     r = s.strip().lower().replace("-", "").replace(" ", "")
     if r not in ROLE_DENSITY:
-        raise SystemExit(f"unknown role {r!r}; known: "
+        raise StepgenError(f"unknown role {r!r}; known: "
                          + ", ".join(sorted(set(ROLE_DENSITY))))
     return r
 
@@ -203,7 +204,7 @@ def resolve(spec, y, tempo, measures, head=0.0):
     if len(roles) != len(spans_):
         listing = "  ".join(f"{i}:{int(t)//60}:{int(t)%60:02d}"
                             for i, t in enumerate(starts))
-        raise SystemExit(
+        raise StepgenError(
             f"got {len(roles)} roles but {len(spans_)} sections were "
             f"detected.\n  sections start at: {listing}\n"
             f"  run sections.py to see them, or give explicit times "

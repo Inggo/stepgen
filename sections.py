@@ -18,8 +18,9 @@ import numpy as np
 import chart, structure, timing
 from tempo import Tempo
 from analyze import decode, SR
+import paths
 
-SONGS_ROOT = "/home/inggo/itgmania/Songs"
+SONGS_ROOT = paths.songs_root()
 
 
 def mmss(t):

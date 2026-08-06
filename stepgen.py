@@ -8,16 +8,18 @@ Produces song.ogg, song.ssc with five difficulties, banner/background/jacket
 artwork, and a trimmed background video. Timing is measured, not guessed --
 see timing.py and the calibration notes in calib.py.
 """
-import argparse, glob, os, re, subprocess, sys, tempfile
+import argparse, glob, os, re, shutil, subprocess, sys, tempfile
 import numpy as np
 
 from analyze import decode, onset_envelope, SR
 from drift import pick_onsets
-import timing, chart, holds, assets, diagnose
+import timing, chart, holds, assets, diagnose, paths
+import progress as _progress
+from errors import StepgenError, Cancelled
 from tempo import Tempo
 
-SONGS_ROOT = "/home/inggo/itgmania/Songs"
-CACHE = os.path.expanduser("~/.itgmania/Cache/Songs")
+SONGS_ROOT = paths.songs_root()
+CACHE = paths.cache_dir()
 
 SSC_HEADER = """#VERSION:0.83;
 #TITLE:{title};
@@ -84,7 +86,7 @@ def parse_time(s):
     try:
         return sum(float(p) * 60 ** i for i, p in enumerate(reversed(parts)))
     except ValueError:
-        raise SystemExit(f"could not read a time from {s!r} (try 2:22 or 142)")
+        raise StepgenError(f"could not read a time from {s!r} (try 2:22 or 142)")
 
 
 def parse_bpms(spec):
@@ -97,16 +99,16 @@ def parse_bpms(spec):
         if not item:
             continue
         if "=" not in item:
-            raise SystemExit(f"tempo mark {item!r} needs a BPM, e.g. 0:44=147.9")
+            raise StepgenError(f"tempo mark {item!r} needs a BPM, e.g. 0:44=147.9")
         t, v = item.split("=", 1)
         try:
             out.append((parse_time(t), float(v)))
         except ValueError:
-            raise SystemExit(f"could not read a BPM from {v!r}")
+            raise StepgenError(f"could not read a BPM from {v!r}")
     if not out:
         return None
     if min(t for t, _ in out) > 0:
-        raise SystemExit("the first tempo mark must be at 0:00")
+        raise StepgenError("the first tempo mark must be at 0:00")
     return sorted(out)
 
 
@@ -130,7 +132,7 @@ def download(url, workdir, want_video=True):
     With want_video off this pulls audio only, which is a much smaller
     download -- a music video is typically 50-100x the size of its audio.
     """
-    cmd = ["yt-dlp", "-o", os.path.join(workdir, "%(id)s.%(ext)s"),
+    cmd = [paths.tool("yt-dlp"), "-o", os.path.join(workdir, "%(id)s.%(ext)s"),
            "--write-thumbnail", "--convert-thumbnails", "png",
            "--no-playlist"]
     if want_video:
@@ -168,7 +170,7 @@ def download(url, workdir, want_video=True):
     media = grab()
     thumbs = glob.glob(os.path.join(workdir, "*.png"))
     if not media:
-        raise SystemExit(
+        raise StepgenError(
             "download produced no media file. If yt-dlp said the video is "
             "unavailable, every player client was refused; if it failed to "
             "connect to googlevideo.com, the media CDN is unreachable -- a "
@@ -200,10 +202,14 @@ def build(audio_src, outdir, title, artist, *, bpm_hint=None, video_src=None,
           art_src=None, titletranslit="", artisttranslit="", credit="stepgen",
           lead_in=1.2, tail=2.0, cut=None, sections=None, starts_at=None,
           source=None, bpms=None, grid_scale=1.0, max_chain=None,
-          density=None, normalize=True, quiet=False):
+          density=None, normalize=True, quiet=False, progress=None):
     os.makedirs(outdir, exist_ok=True)
-    log = (lambda *a: None) if quiet else print
+    # `log` keeps its old name and its old output; the Progress object simply
+    # also forwards each line as an event when a caller is listening.
+    prog = _progress.resolve(progress, quiet, _progress.BUILD_STAGES)
+    log = prog.note
 
+    prog.begin("timing")
     log("  timing...")
     r = timing.resolve(audio_src, bpm_hint)
     bpm, beat0, period = r["bpm"], r["beat0"], 60.0 / r["bpm"]
@@ -234,6 +240,7 @@ def build(audio_src, outdir, title, artist, *, bpm_hint=None, video_src=None,
         filters.append(f"afade=t=out:st={fade_at:.4f}:d={CUT_FADE:.4f}")
 
     if normalize:
+        prog.begin("audio", "measuring loudness")
         log("  measuring loudness...")
         stats = assets.measure_loudness(
             audio_src, ["-ss", f"{head:.6f}", "-t", f"{dur:.6f}"], filters)
@@ -243,26 +250,29 @@ def build(audio_src, outdir, title, artist, *, bpm_hint=None, video_src=None,
                 f"{assets.TARGET_LUFS:.1f} LUFS")
         filters.append(assets.normalize_filter(stats))
 
+    prog.begin("audio", "encoding")
     log("  audio...")
     # -vn is essential, not tidiness: when the source is a video file, ffmpeg
     # will happily map its video stream into the Ogg container and re-encode
     # it to Theora, which takes many minutes and bloats the file.
-    cmd = ["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", audio_src, "-vn",
+    cmd = [paths.tool("ffmpeg"), "-nostdin", "-v", "error", "-y", "-i", audio_src, "-vn",
            "-ss", f"{head:.6f}", "-t", f"{dur:.6f}"]
     if filters:
         cmd += ["-af", ",".join(filters)]
     cmd += ["-c:a", "libvorbis", "-q:a", "6", "-ar", "44100",
             os.path.join(outdir, music)]
-    subprocess.run(cmd, check=True)
+    _progress.run(cmd, prog)
 
+    prog.begin("artwork")
     art = assets.artwork(art_src, outdir) if art_src else {}
     if art:
         log(f"  artwork: {', '.join(sorted(art.values()))}")
 
     bgchanges = ""
+    prog.begin("video")
     if video_src:
         log("  video...")
-        vid = assets.video(video_src, outdir, head, dur)
+        vid = assets.video(video_src, outdir, head, dur, prog=prog)
         bgchanges = f"0.000={vid}=1.000=0=0=1====="
 
     # Re-measure beat 0 on the file that actually ships, not on the source.
@@ -276,6 +286,7 @@ def build(audio_src, outdir, title, artist, *, bpm_hint=None, video_src=None,
     #
     # The tempo cannot drift here, so it is pinned as the hint; only the phase
     # is being recovered.
+    prog.begin("charting", "re-timing")
     log("  re-timing against the encoded audio...")
     enc = timing.resolve(os.path.join(outdir, music), bpm)
     shift = (enc["beat0"] - beat0) * 1000
@@ -291,6 +302,7 @@ def build(audio_src, outdir, title, artist, *, bpm_hint=None, video_src=None,
         tempo = Tempo(beat0, [(0.0, bpm)])
 
     log("  charts...")
+    prog.begin("charting", "reading audio")
     yt = decode(os.path.join(outdir, music))
     env = onset_envelope(yt)
     onsets, _ = pick_onsets(env)
@@ -299,7 +311,9 @@ def build(audio_src, outdir, title, artist, *, bpm_hint=None, video_src=None,
                                   sustains=sustains, sections=sections,
                                   head=head, starts_at=starts_at,
                                   grid_scale=grid_scale, max_chain=max_chain,
-                                  density=density)
+                                  density=density,
+                                  on_tier=lambda i, n, name: prog.step(
+                                      i, n, f"{name} ({i + 1}/{n})"))
 
     samplestart = tempo.t_of_beat(int(grid["measures"] * 0.35) * 4)
     ssc = SSC_HEADER.format(
@@ -326,9 +340,13 @@ def build(audio_src, outdir, title, artist, *, bpm_hint=None, video_src=None,
     for tier, notes, _ in charts:
         ssc += CHART_BLOCK.format(name=tier.name, meter=tier.meter,
                                   credit=credit, notes=notes)
-    with open(os.path.join(outdir, "song.ssc"), "w", encoding="utf-8") as f:
+    prog.begin("writing")
+    with open(os.path.join(outdir, "song.ssc"), "w", encoding="utf-8",
+              newline="") as f:
         f.write(ssc)
-    stamp_diagnostics(outdir, yt)
+    prog.begin("checking")
+    stamp_diagnostics(outdir, yt, log)
+    prog.finish()
 
     pack = os.path.basename(os.path.dirname(outdir))
     cleared = clear_cache(pack, os.path.basename(outdir))
@@ -359,11 +377,11 @@ def renormalize(outdir, quiet=False):
     log = (lambda *a: None) if quiet else print
     music = os.path.join(outdir, "song.ogg")
     if not os.path.exists(music):
-        raise SystemExit(f"no song.ogg in {outdir}")
+        raise StepgenError(f"no song.ogg in {outdir}")
 
     stats = assets.measure_loudness(music)
     if not stats:
-        raise SystemExit("could not measure loudness")
+        raise StepgenError("could not measure loudness")
     before = float(stats["input_i"])
     peak = float(stats["input_tp"])
     # Loudness alone is not enough to call it done: a song can sit on target
@@ -374,7 +392,7 @@ def renormalize(outdir, quiet=False):
 
     tmp = music + ".tmp.ogg"
     subprocess.run(
-        ["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", music, "-vn",
+        [paths.tool("ffmpeg"), "-nostdin", "-v", "error", "-y", "-i", music, "-vn",
          "-af", assets.normalize_filter(stats),
          "-c:a", "libvorbis", "-q:a", "6", "-ar", "44100", tmp],
         check=True, stdin=subprocess.DEVNULL)
@@ -402,12 +420,13 @@ def stamp_diagnostics(outdir, y=None, log=print):
     head = re.sub(r"^// stepgen-(barphase|fit): .*\n?", "", head, flags=re.M)
     head = head.rstrip() + (f"\n// stepgen-barphase: {phase:.2f}"
                             f"\n// stepgen-fit: {fitq:.2f}\n")
-    open(path, "w", encoding="utf-8").write(head + sep + rest)
+    open(path, "w", encoding="utf-8", newline="").write(head + sep + rest)
 
 
 def rechart(outdir, sections=None, starts_at=None, source=None,
             bpm_hint=None, bpms=None, cut=None, shift=None,
-            grid_scale=None, max_chain=None, density=None, quiet=False):
+            grid_scale=None, max_chain=None, density=None, quiet=False,
+            progress=None):
     """Regenerate only the charts, reusing everything already in the folder.
 
     Skips the download, transcode, artwork and video re-encode -- all of
@@ -415,10 +434,12 @@ def rechart(outdir, sections=None, starts_at=None, source=None,
     straight out of the existing .ssc, so a --bpm-hint or --cut decided
     earlier is preserved exactly.
     """
-    log = (lambda *a: None) if quiet else print
+    prog = _progress.resolve(progress, quiet, _progress.RECHART_STAGES)
+    log = prog.note
+    prog.begin("timing")
     path = os.path.join(outdir, "song.ssc")
     if not os.path.exists(path):
-        raise SystemExit(f"no song.ssc in {outdir}")
+        raise StepgenError(f"no song.ssc in {outdir}")
     txt = open(path, encoding="utf-8").read().replace("\r", "")
 
     # Only the offset is needed up front; the tempo, which may be a whole
@@ -557,11 +578,14 @@ def rechart(outdir, sections=None, starts_at=None, source=None,
     env = onset_envelope(y)
     onsets, _ = pick_onsets(env)
     sustains = holds.find(y, onsets, env, tempo)
+    prog.begin("charting")
     grid, charts = chart.generate(y, tempo, end,
                                   sustains=sustains, sections=sections,
                                   head=head, starts_at=starts_at,
                                   grid_scale=grid_scale, max_chain=max_chain,
-                                  density=density)
+                                  density=density,
+                                  on_tier=lambda i, n, name: prog.step(
+                                      i, n, f"{name} ({i + 1}/{n})"))
 
     out = header
     if source:
@@ -575,8 +599,11 @@ def rechart(outdir, sections=None, starts_at=None, source=None,
         out += CHART_BLOCK.format(name=tier.name, meter=tier.meter,
                                   credit=credit, notes=notes)
     with open(path, "w", encoding="utf-8") as fh:
+        prog.begin("writing")
         fh.write(out)
-    stamp_diagnostics(outdir, y)
+    prog.begin("checking")
+    stamp_diagnostics(outdir, y, log)
+    prog.finish()
 
     pack = os.path.basename(os.path.dirname(outdir))
     cleared = clear_cache(pack, os.path.basename(outdir))
@@ -724,9 +751,24 @@ def main():
               artisttranslit=args.artisttranslit)
     finally:
         if tmp:
-            subprocess.run(["rm", "-rf", tmp], check=False)
+            shutil.rmtree(tmp, ignore_errors=True)
     print("  done. Restart ITGMania to pick it up.")
 
 
+def cli():
+    """main(), but user errors print one line instead of a traceback.
+
+    Library callers get StepgenError and can show it however they like; the
+    command line keeps behaving exactly as it did, because SystemExit with a
+    string is what argparse-style tools have always exited with.
+    """
+    try:
+        main()
+    except Cancelled:
+        raise SystemExit("  cancelled.")
+    except StepgenError as e:
+        raise SystemExit(f"  {e}")
+
+
 if __name__ == "__main__":
-    main()
+    cli()

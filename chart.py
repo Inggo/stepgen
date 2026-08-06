@@ -1337,7 +1337,7 @@ def scaled_tiers(scale, max_chain=None, density=None):
 
 def generate(y, tempo, duration, sustains=(), sections=None, head=0.0,
              starts_at=None, grid_scale=1.0, max_chain=None,
-             density=None, seed=0):  # noqa: C901
+             density=None, seed=0, on_tier=None):  # noqa: C901
     """Build every difficulty for one song.
 
     `starts_at` is the moment the song proper begins, on the source timeline;
@@ -1369,7 +1369,12 @@ def generate(y, tempo, duration, sustains=(), sections=None, head=0.0,
         for m in (start, start + length, source, source + length):
             bounds.add(m * ROWS_PER_MEASURE)
     charts = []
-    for tier in scaled_tiers(grid_scale, max_chain, density):
+    tiers = scaled_tiers(grid_scale, max_chain, density)
+    for i, tier in enumerate(tiers):
+        # Charting is the longest stage after the video, and it is the one a
+        # caller can report meaningfully -- five difficulties, in order.
+        if on_tier is not None:
+            on_tier(i, len(tiers), tier.name)
         rows = select(grid, tier, act, section_mult, start_row, src_map)
         path = place(rows, grid["times"], grid, tier,
                      sustains=sustains, bounds=bounds, seed=seed)

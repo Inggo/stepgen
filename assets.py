@@ -51,6 +51,7 @@ def artwork(thumbnail, outdir):
 
 
 import json, re
+import paths
 
 # Target integrated loudness. The pack sits between -3.9 and -9.4 LUFS, so
 # this keeps most songs within a couple of dB of where they already are while
@@ -75,7 +76,7 @@ def measure_loudness(src, pre_args=(), filters=()):
     chain = list(filters) + [
         f"loudnorm=I={TARGET_LUFS}:TP={TARGET_TP}:print_format=json"]
     out = subprocess.run(
-        ["ffmpeg", "-nostdin", "-hide_banner", *pre_args, "-i", src,
+        [paths.tool("ffmpeg"), "-nostdin", "-hide_banner", *pre_args, "-i", src,
          "-af", ",".join(chain), "-f", "null", "-"],
         capture_output=True, text=True, stdin=subprocess.DEVNULL).stderr
     # loudnorm prints its JSON last, spanning several lines. Take the final
@@ -112,7 +113,8 @@ def normalize_filter(stats):
     return f"volume={gain:.2f}dB,{limiter}"
 
 
-def video(src, outdir, head, dur, height=720, fps=30, crf=28, name="bg.mp4"):
+def video(src, outdir, head, dur, height=720, fps=30, crf=28,
+          name="bg.mp4", prog=None):
     """Trim and re-encode the music video to match the trimmed audio.
 
     Re-encoding rather than copying: source MVs run up to 4K60, which is far
@@ -124,12 +126,20 @@ def video(src, outdir, head, dur, height=720, fps=30, crf=28, name="bg.mp4"):
     bearing -- they stop ffmpeg reading the comma as a filter separator.
     """
     dest = os.path.join(outdir, name)
-    subprocess.run([
-        "ffmpeg", "-nostdin", "-v", "error", "-y", "-i", src,
+    # Through progress.run when a caller is watching: this is the longest
+    # single call in a build by a wide margin, so a stop button that only
+    # takes effect once it finishes is not a stop button.
+    cmd = [
+        paths.tool("ffmpeg"), "-nostdin", "-v", "error", "-y", "-i", src,
         "-ss", f"{head:.6f}", "-t", f"{dur:.6f}",
         "-an",
         "-vf", f"scale=-2:'min({height},ih)':flags=bicubic,fps={fps}",
         "-c:v", "libx264", "-preset", "veryfast", "-crf", str(crf),
         "-pix_fmt", "yuv420p", "-movflags", "+faststart",
-        dest], check=True, stdin=subprocess.DEVNULL)
+        dest]
+    if prog is not None:
+        import progress as _progress
+        _progress.run(cmd, prog)
+    else:
+        subprocess.run(cmd, check=True, stdin=subprocess.DEVNULL)
     return name
