@@ -114,6 +114,39 @@ audio and keeps any `--cut`:
 python3 stepgen.py --rechart --title "Song" --pack "My Pack" --bpm-hint 170
 ```
 
+### Two failure modes a whole-song number hides
+
+The on-grid fraction is an average, and both of these average out to something
+unremarkable. `diagnose.py` checks for them after every build and prints the
+command; both were found by playing songs that looked fine on paper.
+
+**A tempo that is merely close.** 青い shipped at 173.21 where 170 was right —
+1.9% out, which accumulates to 1.7s over a 91-second song. It measured 55%
+on-grid: bad enough to feel wrong on a pad, not bad enough to look like a tempo
+error, and none of `timing.RELATIONS` comes near a 1.9% ratio. The signature is
+low phase coherence *everywhere* rather than in one section. `local_tempo`
+ranks nearby candidates by the resultant length of the onsets wrapped at a 16th
+— no beat 0 needed, so the whole sweep is arithmetic on the onset times.
+
+**A spliced section.** Salamin, Salamin came back from a 1-second gap 48ms late
+and held that offset to the end. It still measured 92% on-grid, and `diagnose`
+said nothing, because two thirds of the song fit perfectly. The signature is a
+phase step that *persists*, with coherence staying high — the music is still
+rhythmic, it has simply moved. A short slow segment across the join absorbs it:
+over `span` seconds, `bpm * (1 - step/span)` arrives exactly `step` later and
+carries the rest of the song with it.
+
+Which side of the step is wrong is not always the later one. Where the music
+before the jump was on the grid, the tail is displaced and the fix above
+applies. Where the music *after* is the part that fits, the intro is the odd
+one out, the correction goes the other way, and `diagnose` deliberately prints
+no command — the same one would shift a correct chart by the width of the
+error.
+
+Both checks gate on loudness and onset count. Quiet intros and fade-outs
+produce spurious phase jumps from a handful of scattered onsets; ungated, they
+reported 38ms splices on two perfectly healthy songs.
+
 ### Songs that cannot be fixed this way
 
 `#BPMS` is written with a single entry, so the whole song is assumed to hold
