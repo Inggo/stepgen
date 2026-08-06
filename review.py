@@ -77,14 +77,28 @@ def foot_chart(events, held=None, beam=64):
                 # Repeating a foot is forced, not chosen, while the other is
                 # pinned, so it is neither charged nor counted.
                 again = last == foot and not pinned
-                d = dbl + (1 if again else 0)
-                f = fast + (1 if again and gap < FAST_DOUBLE else 0)
+                # Same foot on the same arrow is a jack, not a leg switch.
+                # The lead foot does not change, so there is nothing to
+                # stumble over -- counting it here reported deliberate jacks
+                # as impossible steps once the generator started writing them.
+                jack = again and p == (lf if foot == 0 else rf)
+                d = dbl + (1 if again and not jack else 0)
+                f = fast + (1 if again and not jack and gap < FAST_DOUBLE else 0)
                 cross = PANELS[nlf][0] > PANELS[nrf][0]
                 xx = x + (1 if cross else 0)
                 c = cost
-                if again:
+                if again and not jack:
                     c += 50.0 if gap < FAST_DOUBLE else \
                          10.0 if gap < 0.5 else 3.0
+                elif jack:
+                    c += 1.0
+                if nlf == nrf:
+                    # Both feet parked on one arrow. Nothing forbids it, but a
+                    # player jacks with one foot and leaves the other where it
+                    # is -- and left free this stance was how the search
+                    # dodged the double-step charge on every jack, hiding the
+                    # thing the count exists to find.
+                    c += 6.0
                 if cross:
                     c += 4.0
                 key = (nlf, nrf, foot)

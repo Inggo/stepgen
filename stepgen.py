@@ -116,6 +116,14 @@ def safe_name(s):
     return SAFE.sub("_", s).strip().rstrip(".")
 
 
+# Player clients to try, in order. The default handles nearly everything; a
+# few videos are only extractable through another, and yt-dlp reports those as
+# "This video is not available" rather than as a format problem. The android
+# client typically returns one combined 360p stream instead of the usual
+# separate tracks, so it is a fallback rather than a preference.
+PLAYER_CLIENTS = (None, "android", "tv_embedded", "ios", "mweb")
+
+
 def download(url, workdir, want_video=True):
     """Fetch media + thumbnail. Returns (media_path, thumbnail_path).
 
@@ -134,13 +142,37 @@ def download(url, workdir, want_video=True):
                 "--merge-output-format", "mp4"]
     else:
         cmd += ["-f", "ba/b"]
-    subprocess.run(cmd + [url], check=True, stdin=subprocess.DEVNULL)
 
-    media = [f for f in glob.glob(os.path.join(workdir, "*"))
-             if not f.endswith(".png")]
+    def grab():
+        """Media files present, ignoring artwork and half-finished parts.
+
+        The .part check is not fussiness: an interrupted download leaves one
+        behind, and counting it as media makes a failed fetch look like a
+        successful one until ffmpeg chokes on it much later.
+        """
+        return [f for f in glob.glob(os.path.join(workdir, "*"))
+                if not f.endswith((".png", ".part", ".ytdl"))]
+
+    for client in PLAYER_CLIENTS:
+        args = list(cmd)
+        if client:
+            args += ["--extractor-args", f"youtube:player_client={client}"]
+            print(f"  retrying with the {client} player client...")
+        subprocess.run(args + [url], stdin=subprocess.DEVNULL)
+        if grab():
+            break
+        # Clear partials so the next client starts clean.
+        for f in glob.glob(os.path.join(workdir, "*.part")):
+            os.remove(f)
+
+    media = grab()
     thumbs = glob.glob(os.path.join(workdir, "*.png"))
     if not media:
-        raise SystemExit("download produced no media file")
+        raise SystemExit(
+            "download produced no media file. If yt-dlp said the video is "
+            "unavailable, every player client was refused; if it failed to "
+            "connect to googlevideo.com, the media CDN is unreachable -- a "
+            "VPN or firewall rather than YouTube.")
     return media[0], (thumbs[0] if thumbs else None)
 
 
@@ -167,8 +199,8 @@ def clear_cache(pack, song):
 def build(audio_src, outdir, title, artist, *, bpm_hint=None, video_src=None,
           art_src=None, titletranslit="", artisttranslit="", credit="stepgen",
           lead_in=1.2, tail=2.0, cut=None, sections=None, starts_at=None,
-          source=None, bpms=None, grid_scale=1.0, normalize=True,
-          quiet=False):
+          source=None, bpms=None, grid_scale=1.0, max_chain=None,
+          density=None, normalize=True, quiet=False):
     os.makedirs(outdir, exist_ok=True)
     log = (lambda *a: None) if quiet else print
 
@@ -266,7 +298,8 @@ def build(audio_src, outdir, title, artist, *, bpm_hint=None, video_src=None,
     grid, charts = chart.generate(yt, tempo, chart_dur,
                                   sustains=sustains, sections=sections,
                                   head=head, starts_at=starts_at,
-                                  grid_scale=grid_scale)
+                                  grid_scale=grid_scale, max_chain=max_chain,
+                                  density=density)
 
     samplestart = tempo.t_of_beat(int(grid["measures"] * 0.35) * 4)
     ssc = SSC_HEADER.format(
@@ -374,7 +407,7 @@ def stamp_diagnostics(outdir, y=None, log=print):
 
 def rechart(outdir, sections=None, starts_at=None, source=None,
             bpm_hint=None, bpms=None, cut=None, shift=None,
-            grid_scale=None, quiet=False):
+            grid_scale=None, max_chain=None, density=None, quiet=False):
     """Regenerate only the charts, reusing everything already in the folder.
 
     Skips the download, transcode, artwork and video re-encode -- all of
@@ -429,6 +462,27 @@ def rechart(outdir, sections=None, starts_at=None, source=None,
     header = header.rstrip() + "\n"
     if grid_scale != 1.0:
         header += f"// stepgen-gridscale: {grid_scale:g}\n"
+    # Same carry-forward. A negative value clears it, matching --starts-at.
+    if max_chain is None:
+        m = re.search(r"^// stepgen-maxchain: (\d+)$", txt, re.M)
+        max_chain = int(m.group(1)) if m else None
+    elif max_chain < 0:
+        max_chain = None
+    header = re.sub(r"^// stepgen-maxchain: .*\n?", "", header, flags=re.M)
+    header = header.rstrip() + "\n"
+    if max_chain is not None:
+        header += f"// stepgen-maxchain: {max_chain:d}\n"
+    # Same carry-forward again. 0 clears it, since a density of 0 is not a
+    # thing anyone wants and -1 needs the equals-sign spelling.
+    if density is None:
+        m = re.search(r"^// stepgen-density: ([\d.]+)$", txt, re.M)
+        density = float(m.group(1)) if m else None
+    elif density <= 0:
+        density = None
+    header = re.sub(r"^// stepgen-density: .*\n?", "", header, flags=re.M)
+    header = header.rstrip() + "\n"
+    if density is not None:
+        header += f"// stepgen-density: {density:g}\n"
 
     # Measure count from the existing chart, so a --cut survives the rebuild.
     body = txt.split("#NOTES:")[1].split(";")[0]
@@ -506,7 +560,8 @@ def rechart(outdir, sections=None, starts_at=None, source=None,
     grid, charts = chart.generate(y, tempo, end,
                                   sustains=sustains, sections=sections,
                                   head=head, starts_at=starts_at,
-                                  grid_scale=grid_scale)
+                                  grid_scale=grid_scale, max_chain=max_chain,
+                                  density=density)
 
     out = header
     if source:
@@ -585,6 +640,21 @@ def main():
                          "a doubled --bpm-hint when a song's felt pulse is "
                          "half its notated tempo: the chart stays identical, "
                          "the notes are simply coloured as quarters not 8ths")
+    ap.add_argument("--max-chain", "--maxchain", type=int, default=None,
+                    dest="max_chain",
+                    help="longest unbroken run of faster-than-quarter notes, "
+                         "for a song that carries continuous 8ths where the "
+                         "rest of the library does not. Lower is sparser; 2 "
+                         "leaves 8ths as isolated syncopations. Stored with "
+                         "the song. Pass --max-chain=-1 to clear it (with the "
+                         "equals sign, or argparse reads -1 as an option)")
+    ap.add_argument("--density", type=float, default=None,
+                    help="scale every difficulty's note budget for this song. "
+                         "The only knob that moves the *share* of 8ths: a bar "
+                         "holds four quarters, so any budget above that has "
+                         "nowhere to go but between the beats. 0.8 is a "
+                         "noticeably lighter chart. Stored with the song; "
+                         "pass 0 to clear it")
     ap.add_argument("--shift", type=float, default=None,
                     help="move the barlines by this many beats without moving "
                          "any note; use when the first step lands before the "
@@ -620,6 +690,7 @@ def main():
                 bpm_hint=args.bpm_hint, bpms=parse_bpms(args.bpms),
                 cut=parse_time(args.cut) if args.cut else None,
                 shift=args.shift, grid_scale=args.grid_scale,
+                max_chain=args.max_chain, density=args.density,
                 starts_at=(None if args.starts_at is None else
                            (-1.0 if args.starts_at == "" else
                             parse_time(args.starts_at))))
@@ -647,6 +718,8 @@ def main():
               sections=args.sections,
               starts_at=parse_time(args.starts_at) if args.starts_at else None,
               source=args.source or args.url, bpms=parse_bpms(args.bpms),
+              grid_scale=args.grid_scale or 1.0, max_chain=args.max_chain,
+              density=args.density,
               titletranslit=args.titletranslit,
               artisttranslit=args.artisttranslit)
     finally:

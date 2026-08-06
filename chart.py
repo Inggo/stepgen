@@ -45,6 +45,29 @@ BURST_MIN_DB = -9.0
 # charts safer and more repetitive; lowering it does the reverse.
 NGRAM_WEIGHT = 1.0
 VARIETY_WEIGHT = 0.45
+# Stepping the arrow a foot already rests on. Physically this is the easiest
+# move on the pad, so the charge is a variety device rather than a cost: it
+# stops the search parking one foot on L and the other on R, which costs no
+# movement, repeats no panel between consecutive notes, and is a chart with
+# no up or down arrows in it.
+#
+# It is also what keeps L,R,L,R out of the charts -- one occurrence across
+# the whole library against 78 in the DDR charts -- so lowering it is the
+# obvious fix for that, and it does not work. Measured over six songs, with
+# DDR at LRLR+RLRL 5.28%, RUDL+LDUR 6.71%, up/down-to-left/right 0.97 and
+# panel balance 0.80:
+#
+#   2.5   1.91%   8.60%   0.87   0.77      <- here
+#   1.5   2.56%   3.83%   0.69   0.76
+#   1.0   3.49%   1.27%   0.68   0.72
+#   0.5   4.46%   2.23%   0.72   0.70
+#
+# Left-right alternation does climb, but it arrives by demolishing the
+# diagonal patterns it was supposed to sit alongside -- past DDR's rate and
+# down to a fifth of it -- while the axis ratio and panel balance both get
+# worse. One imbalance traded for another. Whatever is missing here is not
+# priced by this term.
+HERE_COST = 2.5
 
 # A same-panel repeat is a jack once it comes faster than a quarter note; at
 # quarter spacing and slower it is just two steps that happen to share an
@@ -52,6 +75,20 @@ VARIETY_WEIGHT = 0.45
 # 8th at 99 BPM and a 16th at 200 -- the tempo-blind version let every 8th
 # jack through on the slower songs.
 JACK_BEATS = 0.75
+# ...but never stricter than this in wall-clock terms. Whether stepping the
+# same arrow twice is comfortable is a question about the foot, not about the
+# notation: at 70 BPM an 8th is 429ms apart, which is slower than a quarter
+# note at 140, and refusing it there while allowing it here is backwards.
+# The beats-only rule banned every 8th jack at every tempo, and same-panel
+# repeats came out at 1.5% of steps against 6.2% in the DDR charts.
+JACK_FLOOR = 0.33
+# What a permitted same-panel repeat costs, once it is slow enough to be one.
+# Calibrated against the DDR charts' 6.2% rather than chosen: the ban decides
+# which jacks are possible and this decides how often the sampler takes one.
+# 1.5 measures 6.1% against DDR's 6.2%; 1.2 measures 6.0-7.7% and 2.0 measures
+# 4.5%. Repeat runs at one setting vary by about +-1.5 points across six
+# songs, so do not read a single number here as precise.
+JACK_COST = 1.5
 
 # No double-step inside an 8th run: the same foot is only asked again once the
 # beat has come back around. Musical for the same reason, and the error runs
@@ -71,7 +108,8 @@ def tempo_limits(tier, period):
     """
     if tier.jacks:
         return 0.0, 0.0
-    return period * JACK_BEATS, max(DOUBLE_FLOOR, period * DOUBLE_BEATS)
+    return (min(period * JACK_BEATS, JACK_FLOOR),
+            max(DOUBLE_FLOOR, period * DOUBLE_BEATS))
 
 
 # How often a note is a jump or a hold, given the rest that follows it.
@@ -105,7 +143,7 @@ class Difficulty:
                  holds=0.0, hold_rate=0.03, physical=0.25, jump_rest=1.0,
                  jump_rest_secs=0.0, burst_rows=None, burst_rate=0.0,
                  jacks=False, hold_gap=0.0, onbeat_bias=0.0,
-                 ending_scale=0.0):
+                 ending_scale=0.0, max_chain=0):
         self.name = name          # StepMania difficulty slot
         self.meter = meter        # displayed block rating
         self.step_rows = step_rows  # grid divisor: 12=4ths, 6=8ths, 3=16ths
@@ -160,6 +198,31 @@ class Difficulty:
         # Share of ENDING_RATES applied when marking the end of a phrase.
         # 0 leaves the tier alone.
         self.ending_scale = ending_scale
+        # Longest unbroken chain of faster-than-quarter notes. 0 means no cap.
+        #
+        # This is a separate question from how many notes a tier gets, and the
+        # note budget cannot answer it: a measure told to hold seven notes in
+        # an 8th grid has nowhere to put them but seven consecutive 8ths.
+        # Across the pack that produced charts where 45% of Medium's notes sat
+        # inside a chain of four or more, against 28% in the DDR charts -- and
+        # a fat tail of five- and seven-note chains that DDR does not have at
+        # all. DDR spends its 8ths on two- and three-note bursts: a pickup
+        # into a beat, a syncopation off one. Same note count, different
+        # chart, and the difference is most of what "too dense to enjoy"
+        # meant on a pad.
+        #
+        # The pack-wide defaults are deliberately mild -- they take out runs
+        # longer than about three beats and cost 6% of the notes -- because
+        # only two songs in the library were reported as too dense and a
+        # tighter default would rewrite the ones that play well. Songs that
+        # need more get --max-chain.
+        #
+        # Do not expect a smooth knob. A run that starts on a beat can only be
+        # cut before another beat, so an 8th chain either survives at five
+        # notes or collapses to three: measured over six songs, caps of 5 and
+        # 6 both leave 44% of notes inside a chain of four or more, and 4
+        # drops that to 3.7%. There is no setting that lands on DDR's 24%.
+        self.max_chain = max_chain
 
 
 TIERS = [
@@ -168,15 +231,18 @@ TIERS = [
     # Easy needs 8ths: at slower tempos a 4ths-only chart hits the same
     # density ceiling as Beginner and the two become indistinguishable.
     Difficulty("Easy",      3,  6, 2.0, 0.000, 0.0, np.inf, 2.0, 0.060, 0.80, 2.0, 0.00,
-               hold_gap=0.45, onbeat_bias=0.80, ending_scale=ENDING_SCALE),
+               hold_gap=0.45, onbeat_bias=0.80, ending_scale=ENDING_SCALE,
+               max_chain=6),
     Difficulty("Medium",    5,  6, 3.4, 0.015, 2.4, np.inf, 3.0, 0.055, 0.50, 1.0, 0.00,
-               hold_gap=0.35, onbeat_bias=0.55, ending_scale=ENDING_SCALE),
+               hold_gap=0.35, onbeat_bias=0.55, ending_scale=ENDING_SCALE,
+               max_chain=6),
     # Hard is where the absolute floor does the work: 300ms lets a jump into
     # an 8th through at 90 BPM, where there is time for it, and blocks the
     # same pattern at 138 and above, where there is not.
     Difficulty("Hard",      8,  6, 5.2, 0.035, 1.6, 14.0,   4.0, 0.045, 0.30, 0.4, 0.30,
                burst_rows=3, burst_rate=0.18,
-               hold_gap=0.20, onbeat_bias=0.25, ending_scale=ENDING_SCALE),
+               hold_gap=0.20, onbeat_bias=0.25, ending_scale=ENDING_SCALE,
+               max_chain=10),
     Difficulty("Challenge", 11, 3, 8.0, 0.060, 1.0,  7.0,   6.0, 0.045, 0.25, 0.0, 0.15,
                jacks=True, ending_scale=ENDING_SCALE),
 ]
@@ -370,7 +436,9 @@ def select(grid, tier, act, section_mult=None, start_row=0, src_map=None):
                 keep.append(r)
         for r in sorted(keep):
             chosen.append(base + r)
-    return align_runs(chosen, loud, tier, floor=start_row)
+    # Cap after aligning, not before: align_runs pulls a run's start back onto
+    # the beat, which makes the run one note longer than the cap just allowed.
+    return cap_runs(align_runs(chosen, loud, tier, floor=start_row), tier)
 
 
 def align_runs(chosen, loud, tier, chain=6, min_run=3, floor=0):
@@ -412,8 +480,120 @@ def align_runs(chosen, loud, tier, chain=6, min_run=3, floor=0):
     return out
 
 
+def _split_chains(rows, quarter=12):
+    """Partition rows into maximal runs of evenly spaced fast notes.
+
+    Evenly spaced, not merely close together. Taking any gap under a quarter
+    as continuous looks equivalent and is not: removing one note from a 16th
+    run leaves an 8th behind, which is still under a quarter, so the run would
+    be judged unbroken however many notes were taken out of it and the cap
+    would never bite on a burst measure. Against the run's own spacing that
+    same gap is a break, which is also what it sounds like -- the stream stops
+    and the player re-anchors.
+    """
+    out, i = [], 0
+    rows = sorted(rows)
+    while i < len(rows):
+        j, step = i, None
+        while j + 1 < len(rows):
+            gap = rows[j + 1] - rows[j]
+            if gap >= quarter or (step is not None and gap != step):
+                break
+            step = gap
+            j += 1
+        out.append(rows[i:j + 1])
+        i = j + 1
+    return out
+
+
+def _thin_chain(chain, cap):
+    """Drop notes from one chain until no surviving piece is longer than `cap`.
+
+    Breaks are taken immediately before a beat wherever possible, so each
+    piece left behind still starts on one -- the same property align_runs
+    exists to guarantee, and it would be undone by cutting anywhere else.
+    Dropping the note *before* the downbeat is also the musical choice: it is
+    the approach that goes, and the beat it was leading into survives.
+    """
+    kept, since = [], 0
+    for r in chain:
+        if since >= cap:
+            if r % 12:
+                since = 0             # this note is off the beat: drop it
+                continue
+            if kept and kept[-1] % 12:
+                kept.pop()            # drop the approach into this downbeat
+                kept.append(r)
+                since = 1
+                continue
+            # Every note in reach is on a beat, so there is nothing to drop
+            # that would not leave a hole in the pulse. Let it run long.
+        kept.append(r)
+        since += 1
+    return kept
+
+
+def cap_runs(chosen, tier, quarter=12):
+    """Limit how long a chain of faster-than-quarter notes may run.
+
+    See Difficulty.max_chain for why this is not something the note budget can
+    express. Runs are found by spacing rather than by note colour so that a
+    burst measure's 16ths count as the same kind of thing.
+    """
+    if not tier.max_chain or not chosen:
+        return chosen
+    out = []
+    for chain in _split_chains(chosen, quarter):
+        out.extend(_thin_chain(chain, tier.max_chain)
+                   if len(chain) > tier.max_chain else chain)
+    return out
+
+
 def is_crossover(lf, rf):
     return PANELS[lf][0] > PANELS[rf][0]
+
+
+def _mobility(lf, rf):
+    """How many of the eight (foot, panel) moves a stance still allows."""
+    return sum(not is_crossover(p if foot == LEFT else lf,
+                                p if foot == RIGHT else rf)
+               for foot in (LEFT, RIGHT) for p in range(4))
+
+
+# Precomputed, and consulted for every candidate step.
+MOBILITY = {(a, b): _mobility(a, b) for a in range(4) for b in range(4)}
+MOBILITY_MAX = max(MOBILITY.values())
+# Charged for how much freedom the *resulting* stance gives up.
+#
+# This is the one place the cost function looks a step ahead, and it is here
+# because without it the pad has a trap the sampler cannot see. Standing with
+# both feet in the centre column -- one on U, one on D -- leaves is_crossover
+# banning half the ways out: the left foot may no longer reach R, nor the
+# right foot L. Every other stance allows all eight moves. So the walk falls
+# into the up-down pocket and bounces there, and a per-note cost has no way
+# to know, because at the moment of the step nothing is wrong.
+#
+# Measured, this was the whole of the difference against DDR. Generated
+# charts ran U-to-D and D-to-U at 27.0% of transitions against DDR's 19.3%,
+# and L-to-R and R-to-L at 16.6% against 19.9% -- the surplus sat in exactly
+# those two cells and nowhere else.
+#
+# Penalising same-axis repeats instead, which is the obvious reading of the
+# symptom, makes it worse rather than better: it charges L,R,L,R exactly as
+# much as U,D,U,D, and since left-right pairs were already the scarcer of the
+# two they disappear first. Raising that weight moved the ratio from 1.54 to
+# 9.73 in the wrong direction while draining both axes into diagonal steps.
+#
+# 0.8 measures 0.94 against DDR's 0.97, over six songs spanning 71-160 BPM.
+# Either side: 0.6 gives 1.11, 1.0 gives 0.89, 1.3 gives 0.83, 2.0 gives 0.65.
+# Monotone and gentle throughout, so this is a calibration rather than a
+# knife edge.
+#
+# Calibrate it on real songs. A synthetic uniform 8th-note run says 2.0, and
+# is wrong by more than a factor of two: real charts carry rests, quarters
+# and repeated sections, and the pocket this term prices is one the sampler
+# only falls into when it has a long unbroken run to fall into it during.
+MOBILITY_WEIGHT = 0.8
 
 
 def dist(a, b):
@@ -487,10 +667,24 @@ def step_cost(foot, p, lf, rf, last, recent, pin, gap, tier, limits):
     here = lf if foot == LEFT else rf
     other = rf if foot == LEFT else lf
     c = 0.0
+    # A jack is one foot stepping one arrow twice running, and that is a
+    # single event rather than three. The double-step charge below, the
+    # "foot is already standing there" charge, and the jack charge itself
+    # each independently describe *the same fact* -- that this foot did not
+    # move -- and stacking all three priced the technique out of the charts:
+    # same-panel repeats came out at 1.5% of steps against DDR's 6.2%, and
+    # stayed under 3% even with the jack charge set to zero, because the
+    # other two were doing the work.
+    #
+    # It is also not a leg switch. The double-step ban exists to stop the
+    # lead foot changing mid-run, which is what a player stumbles over; a
+    # jack changes nothing, it repeats. So the jack limit is the right gate
+    # for it and the double-step limit is not.
+    jack = last == foot and p == here and bool(recent) and recent[-1] == p
     # Same foot twice is a double-step. Time to reset makes it survivable,
     # never free. While a foot is pinned by a hold the other has no choice,
     # so charging for it would be charging for something forced.
-    if last == foot and pin is None:
+    if last == foot and pin is None and not jack:
         # The other foot is always a candidate here, so refusing this one can
         # never empty the candidate list.
         if gap < limits[1]:
@@ -498,15 +692,15 @@ def step_cost(foot, p, lf, rf, last, recent, pin, gap, tier, limits):
         c += 12.0 if gap < 0.25 else \
              8.0 if gap < 0.50 else \
              4.0 if gap < 1.00 else 1.5
-    if p == here:                       # foot is already standing there
-        c += 2.5 if gap >= 0.25 else 5.0
+    if p == here and not jack:          # foot is already standing there
+        c += HERE_COST if gap >= 0.25 else 2 * HERE_COST
     if recent and recent[-1] == p:
         # At speed this is a jack. A cost alone is not enough: scaled by a
         # low physical weight it still leaves roughly a one-in-three chance,
         # which is how bursts ended up hammering one arrow.
         if gap < limits[0] and not tier.jacks:
             return None
-        c += 1.5 if gap >= 0.25 else 4.0
+        c += JACK_COST if gap >= 0.25 else 4.0
     if p == other and pin is None:
         c += 2.0
     nlf = p if foot == LEFT else lf
@@ -514,7 +708,13 @@ def step_cost(foot, p, lf, rf, last, recent, pin, gap, tier, limits):
     if is_crossover(nlf, nrf):
         if not np.isfinite(tier.crossovers):
             return None
+        # Priced by the tier, and not also by mobility: a crossed stance is
+        # short of options precisely because it is crossed, so charging both
+        # is charging twice for one fact -- and on the two tiers that allow
+        # crossovers at all it would price them out of the vocabulary.
         c += tier.crossovers
+    else:
+        c += MOBILITY_WEIGHT * (MOBILITY_MAX - MOBILITY[(nlf, nrf)])
     c += dist(here, p) * (0.5 if gap >= 0.2 else 1.8)
     c += VARIETY_WEIGHT * recent.count(p)
     if len(recent) >= 3 and all(AXIS[q] == AXIS[p] for q in recent[-3:]):
@@ -863,6 +1063,31 @@ def fix_run_starts(events, tier, chain=6, min_run=3):
     return {r: cols for r, cols in events.items() if r not in drop}
 
 
+def cap_chains(events, tier, quarter=12):
+    """Re-impose the run-length cap after copying.
+
+    cap_runs applies it during selection; apply_repeats then splices whole
+    measures in, and a copied measure that opens on an 8th landing right after
+    one that ended on an 8th joins two capped runs into one that is not.
+
+    As in fix_run_starts, only a plain single step may be dropped -- taking a
+    hold end strands the other, and taking a jump would silently undo the
+    phrase ending that put it there.
+    """
+    if not tier.max_chain:
+        return events
+    rows = sorted(r for r, cols in events.items()
+                  if any(ch in "12" for ch in cols.values()))
+    droppable = {r for r in rows
+                 if len(events[r]) == 1 and "1" in events[r].values()}
+    drop = set()
+    for chain in _split_chains(rows, quarter):
+        if len(chain) > tier.max_chain:
+            kept = set(_thin_chain(chain, tier.max_chain))
+            drop |= {r for r in chain if r not in kept} & droppable
+    return {r: cols for r, cols in events.items() if r not in drop}
+
+
 def sanitise_holds(events):
     """Repair holds broken by copying.
 
@@ -1065,7 +1290,7 @@ def measure_chart(notes, tempo):
     return corpus.features(events, 0)
 
 
-def scaled_tiers(scale):
+def scaled_tiers(scale, max_chain=None, density=None):
     """Tier copies with their note grids coarsened or refined.
 
     A tier's step_rows is a subdivision of the beat, so it assumes the song is
@@ -1075,10 +1300,26 @@ def scaled_tiers(scale):
     tempo keeps the chart identical and only changes how it is notated: the
     same steps, at the same moments, coloured as quarters instead of 8ths.
 
+    `max_chain` overrides every tier's run-length limit for one song. A few
+    tracks carry continuous 8ths where the rest of the library does not, and
+    they come out dense enough to be unpleasant while the default leaves the
+    other songs where they should be. Applied to the tiers that already cap
+    at all, so it cannot start capping Beginner or Challenge by surprise.
+
+    `density` scales every tier's note budget for one song. It is the only
+    thing that moves the *share* of 8ths: a measure holds four quarters, so
+    any budget above that has nowhere to go but between the beats, and no
+    amount of on-beat bias can put it back. At 123 BPM, Medium's 3.4 nps
+    needs about six notes a bar and so cannot help but run a third of them
+    off the beat. max_chain cannot substitute -- it governs how long a run
+    is, not how many notes there are, and its useful settings are far apart
+    (a cap of 2 strips the off-beats out entirely at 6% 8ths, 3 lands at
+    33%, with nothing in between).
+
     Copies, not the shared TIERS: those carry per-song state already and
     mutating them would leak one song's settings into the next.
     """
-    if scale == 1.0:
+    if scale == 1.0 and max_chain is None and density is None:
         return TIERS
     out = []
     for t in TIERS:
@@ -1086,12 +1327,17 @@ def scaled_tiers(scale):
         c.step_rows = max(1, int(round(t.step_rows * scale)))
         if t.burst_rows:
             c.burst_rows = max(1, int(round(t.burst_rows * scale)))
+        if max_chain is not None and t.max_chain:
+            c.max_chain = max_chain
+        if density is not None:
+            c.nps = t.nps * density
         out.append(c)
     return out
 
 
 def generate(y, tempo, duration, sustains=(), sections=None, head=0.0,
-             starts_at=None, grid_scale=1.0, seed=0):  # noqa: C901
+             starts_at=None, grid_scale=1.0, max_chain=None,
+             density=None, seed=0):  # noqa: C901
     """Build every difficulty for one song.
 
     `starts_at` is the moment the song proper begins, on the source timeline;
@@ -1123,7 +1369,7 @@ def generate(y, tempo, duration, sustains=(), sections=None, head=0.0,
         for m in (start, start + length, source, source + length):
             bounds.add(m * ROWS_PER_MEASURE)
     charts = []
-    for tier in scaled_tiers(grid_scale):
+    for tier in scaled_tiers(grid_scale, max_chain, density):
         rows = select(grid, tier, act, section_mult, start_row, src_map)
         path = place(rows, grid["times"], grid, tier,
                      sustains=sustains, bounds=bounds, seed=seed)
@@ -1135,8 +1381,21 @@ def generate(y, tempo, duration, sustains=(), sections=None, head=0.0,
         # sanitise_holds last of the three: either gate can strip a hold's
         # release and leave its head open.
         events = sanitise_holds(events)
-        events = fix_footing(events, tempo, tier)
+        # Take notes away first, then repair the footing around what is left.
+        # Order matters more than it looks: removing one note flips which foot
+        # leads every note after it, so a run that alternated cleanly can come
+        # out of a trim needing a crossover. Running the repair last means it
+        # sees the notes the player will actually see.
+        # cap_chains before fix_run_starts, and both before fix_footing.
+        # Breaking a chain is supposed to leave each piece starting on a beat,
+        # but it can only drop a plain step -- a hold end or a jump has to
+        # stay -- so when the note it wanted is not droppable the remainder
+        # can begin between beats. Running the alignment pass afterwards
+        # cleans that up; the other way round left 7 off-beat runs on one
+        # Hard chart.
+        events = cap_chains(events, tier)
         events = fix_run_starts(events, tier)
+        events = fix_footing(events, tempo, tier)
         # Last, so nothing downstream undoes it: fix_footing would see the new
         # jump as a stance to foot around, and fix_run_starts counts a hold
         # release as part of a run.

@@ -54,6 +54,7 @@ repeated:
 | notes over a logo sting or spoken intro | `--starts-at 0:25` |
 | song runs on past where it should end | `--cut 2:22` |
 | a section is too sparse or too busy | `--sections` (see *Section labels*) |
+| one song is far busier than the rest | `--max-chain 2` (see *When one song is denser*) |
 | too loud or too quiet against other packs | `--renormalize` |
 
 All of these except the loudness one work through `--rechart`, which reuses
@@ -176,6 +177,62 @@ enforced at row precision rather than measure precision — a measure runs a
 couple of seconds, which is long enough to leave notes inside a 5-second
 label sting. Stored in the `.ssc` and reused by later rebuilds;
 `--starts-at ''` clears it.
+
+## When one song is denser than the rest
+
+Most tuning here is pack-wide and calibrated against the DDR charts. A few
+songs still land wrong because they carry continuous 8ths where the library
+does not, and they come out dense enough to stop being fun on a pad while
+every other song is where it should be. Two knobs, both stored in the `.ssc`
+and reused by later rebuilds:
+
+```bash
+# Cap unbroken 8th runs. 2 leaves 8ths as isolated syncopations.
+python3 stepgen.py --rechart --title "Song" --pack "My Pack" --max-chain 2
+
+# Scale the note budget. The only knob that moves the *share* of 8ths.
+python3 stepgen.py --rechart --title "Song" --pack "My Pack" --density 0.85
+
+# Halve every tier's grid: same music, quarters instead of 8ths.
+python3 stepgen.py --rechart --title "Song" --pack "My Pack" --grid-scale 2
+```
+
+The three do different jobs and `--max-chain` is the coarsest. It governs how
+*long* a run is, not how many notes there are, and its useful settings are far
+apart: on one 123 BPM song a cap of 2 strips the off-beats out entirely at 6%
+8ths, 3 lands at 33%, and there is nothing in between — because a run that
+starts on a beat can only be cut before another beat.
+
+`--density` is what moves the share of 8ths, and it is arithmetic rather than
+preference: a bar holds four quarters, so at 123 BPM a Medium budget of 3.4
+nps needs about six notes a bar and a third of them have nowhere to go but
+between the beats. No amount of on-beat bias puts them back.
+
+Measured on that song: the default gives 600 notes at 33% 8ths, `--max-chain 2`
+gives 435 at 6%, and `--grid-scale 2` gives 446 at 0%. Reach for `--grid-scale`
+last — it coarsens every tier and drops Medium to about Easy's density.
+`--max-chain=-1` clears it (with the equals sign, or argparse reads `-1` as an
+option); `--density 0` clears that.
+
+**A song whose off-beats are as loud as its beats will not respond to any of
+them.** Check before reaching for a knob:
+
+```python
+q  = env_at(env, tempo.t_of_beat(np.arange(0, nbeats, 1.0)))     # on the beat
+e8 = env_at(env, tempo.t_of_beat(np.arange(0.5, nbeats, 1.0)))   # the "and"
+print(e8.mean() / q.mean())
+```
+
+Around 0.55 the beat is well defined and everything here behaves. Approaching
+1.0 the detector is guessing which of the two is the downbeat, `--density`
+stops reducing the 8th share because the selector has no reason to prefer
+quarters, and the chart can come out a half-beat off with nothing in the
+timing statistics to show for it — one song measured 0.95, sat at 92% on-grid,
+and still played wrong. A continuous 8th stream hides this completely, so it
+only surfaces once the chart is thinned. Fix it with `--shift 0.5` and confirm
+with `click.py`; whole-beat shifts move barlines only, but a half-beat shift
+moves the notes, which is the point here.
+
 
 ## Loudness
 
@@ -314,7 +371,58 @@ has caused a bug in both directions.
   again until the beat has come back around. This is refused outright, not
   priced: sampling means even an expensive option comes up sometimes, and
   "sometimes" inside an 8th run is a stumble.
-- **No jack below Challenge** (`JACK_BEATS`), same reasoning.
+- **No jack faster than a quarter note** (`JACK_BEATS`), same reasoning — but
+  floored in wall-clock terms (`JACK_FLOOR`), because whether stepping the same
+  arrow twice is comfortable is a question about the foot, not the notation. At
+  70 BPM an 8th is 429ms apart, slower than a quarter at 140; banning it there
+  while allowing it here is backwards, and the beats-only rule left same-panel
+  repeats at 1.5% of steps against DDR's 6.2%.
+
+  A jack is also charged **once**, not three times. The double-step charge,
+  the "foot is already standing there" charge and the jack charge each
+  independently describe the same fact — that this foot did not move — and
+  stacking all three kept jacks under 3% even with the jack charge set to
+  zero. Nor is a jack a leg switch: the double-step ban exists to stop the
+  lead foot changing mid-run, which is what a player stumbles over, and a
+  jack changes nothing. `JACK_BEATS`/`JACK_FLOOR` gate it; `DOUBLE_BEATS`
+  does not.
+- **Runs have a length limit** (`max_chain`). This is a separate question from
+  how many notes a tier gets, and the note budget cannot express it: a measure
+  told to hold seven notes in an 8th grid has nowhere to put them but seven
+  consecutive 8ths. That produced Medium charts with 45% of their notes inside
+  a chain of four or more, against 28% in the DDR charts — same note count,
+  and most of what "too dense to enjoy" meant on a pad. DDR spends its 8ths on
+  two- and three-note bursts. `cap_runs` breaks over-long chains immediately
+  before a beat, so each surviving piece still starts on one.
+
+  The defaults are deliberately mild — they take out runs longer than about
+  three beats and cost 6% of the notes — because only two songs in the
+  library played as too dense, and a tighter default would rewrite the ones
+  that play well. Use `--max-chain` for a song that needs more; it is stored
+  with the song like `--grid-scale`.
+
+  **Do not expect a smooth knob.** A run that starts on a beat can only be cut
+  before another beat, so an 8th chain either survives at five notes or
+  collapses to three. Measured over six songs, caps of 5 and 6 both leave 44%
+  of notes inside a chain of four or more, and a cap of 4 drops that to 3.7%.
+  There is no setting that lands on DDR's 24%.
+- **Stances that reduce your options cost something** (`MOBILITY_WEIGHT`).
+  This is the one place the cost function looks a step ahead, and it exists
+  because the pad has a trap the sampler cannot otherwise see. Standing with
+  both feet in the centre column — one on U, one on D — leaves `is_crossover`
+  banning half the ways out: the left foot can no longer reach R, nor the
+  right foot L. Every other stance allows all eight moves. So the walk falls
+  into the up-down pocket and bounces, and nothing is wrong at the moment of
+  any individual step. Generated charts ran U↔D at 27.0% of transitions
+  against DDR's 19.3%, and L↔R at 16.6% against 19.9% — the whole surplus sat
+  in those two cells.
+
+  Penalising same-axis repeats instead is the obvious reading of the symptom
+  and it makes things worse: it charges `LRLR` exactly as much as `UDUD`, and
+  since left-right pairs were already the scarcer of the two they vanish
+  first. Raising that weight drove the ratio from 1.54 to **9.73** — the
+  wrong way — while draining both axes into diagonal steps. Measure the
+  transition matrix before believing any story about this.
 - **Holds do not sit over fast work** (`hold_gap`). One foot is pinned, so
   everything underneath is a single-foot run.
 
@@ -325,9 +433,14 @@ fine on screen and hurt to actually dance.
 this note by note, but `apply_repeats` splices whole measures in afterwards, so
 a copied block's opening notes now follow a foot state they were never sampled
 against. `fix_footing` re-walks the finished chart and repairs what no longer
-foots; `fix_run_starts` does the same for run alignment. This is the single
-most repeated bug in this project — holds, the fade gate, jacks and footing
-have each been broken this way by a later pass.
+foots; `fix_run_starts` and `cap_chains` do the same for run alignment and run
+length. This is the single most repeated bug in this project — holds, the fade
+gate, jacks and footing have each been broken this way by a later pass.
+
+**Passes that remove notes must run before `fix_footing`, not after.** Removing
+one note flips which foot leads every note after it, so a trim can turn a run
+that alternated cleanly into one that needs a crossover. The footing repair has
+to see the notes the player will actually see.
 
 `fix_footing` must keep many foot states alive rather than commit to the
 cheapest at each note. Whether a run is footable usually depends on which foot
