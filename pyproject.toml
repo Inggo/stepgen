@@ -18,9 +18,10 @@ download = ["yt-dlp"]
 
 [project.scripts]
 stepgen = "stepgen:cli"
+stepgen-ui = "ui:serve"
 
 [tool.setuptools]
 py-modules = ["analyze", "assets", "bands", "calib", "chart", "click",
               "corpus", "diagnose", "drift", "errors", "holds", "octave",
               "paths", "progress", "quant", "review", "sections", "stepgen",
-              "structure", "tap", "tempo", "timing", "validate"]
+              "structure", "tap", "tempo", "timing", "ui", "validate"]

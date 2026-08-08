@@ -167,6 +167,29 @@ If only a late section is bad, `--cut` before it. If only the opening is,
 `--starts-at` after it. If it is the whole song, it needs a different source
 or a different song.
 
+## The UI
+
+```bash
+python3 ui.py            # opens http://127.0.0.1:8765
+```
+
+Lists every song the generator built, with its BPM, stored on-grid fit and the
+per-song settings it carries. Selecting one shows the same audit `review.py`
+prints, plus a form for the settings that accumulated from playtesting —
+`--bpm-hint`, `--bpms`, `--shift`, `--cut`, `--starts-at`, `--max-chain`,
+`--density`, `--grid-scale`. Builds and recharts run as jobs with a progress
+bar and a working cancel button.
+
+Standard library only, bound to the loopback interface. A GUI toolkit would
+mean per-platform packaging to reach a place a browser already reaches on both.
+
+Two deliberate limits. The list is header-only — it reads each `.ssc` and the
+`// stepgen-` markers already in it, never the audio, because `diagnose` costs a
+couple of seconds a song and a library-wide scan would take minutes. The timing
+check that *does* read the audio is a button, and runs as a job. And only songs
+with a `song.ssc` are listed: reference packs name their charts after the song
+and are not ours to rechart.
+
 ## Installing, and where things are
 
 ```bash
