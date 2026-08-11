@@ -22,8 +22,10 @@ rather than server-sent events because a poll cannot be left half-open by a
 sleeping laptop, and the cost at one client is nothing.
 """
 import json
+import math
 import os
 import re
+import subprocess
 import threading
 import traceback
 import webbrowser
@@ -119,8 +121,35 @@ def library():
     return out
 
 
+def audio_span(d, txt, tempo, measures):
+    """Where the chart ends and where the audio ends, on the source clock.
+
+    `cut at` is a time in the original source, so removing a cut means asking
+    for an end at or past the end of the audio the folder still holds -- which
+    rechart() clamps. That number is not otherwise anywhere on screen, and
+    without it the only way to find it is guessing. ffprobe reads the
+    container header, so no audio is decoded here either.
+    """
+    m = re.search(r"^// stepgen-head: ([\d.]+)$", txt, re.M)
+    head = float(m.group(1)) if m else 0.0
+    out = {"chart_end": round(tempo.t_of_beat(measures * 4) + head, 2),
+           "audio_end": None}
+    try:
+        p = subprocess.run(
+            [paths.tool("ffprobe"), "-v", "error", "-show_entries",
+             "format=duration", "-of", "csv=p=0", os.path.join(d, "song.ogg")],
+            capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=10)
+        # Rounded up: this number is shown as the value to type into `cut at`,
+        # and a value a fraction short of the end would quietly leave the tail
+        # out instead of clearing the cut.
+        out["audio_end"] = math.ceil(float(p.stdout.strip()) + head)
+    except Exception:
+        pass                    # no ffprobe, no song.ogg: the line is dropped
+    return out
+
+
 def detail(pack, title):
-    """The full audit. Parses the chart but still reads no audio."""
+    """The full audit. Parses the chart; reads no audio beyond its length."""
     d = song_dir(pack, title)
     tempo, offset, charts = review.parse(os.path.join(d, "song.ssc"))
     out = []
@@ -145,9 +174,11 @@ def detail(pack, title):
             "flags": flags, "problems": a["problems"][:5],
         })
     with open(os.path.join(d, "song.ssc"), encoding="utf-8") as fh:
-        head = fh.read().split("#NOTEDATA:;")[0]
-    fields = dict(FIELD.findall(head))
+        txt = fh.read().replace("\r", "")
+    fields = dict(FIELD.findall(txt.split("#NOTEDATA:;")[0]))
     return {"summary": summary(pack, title), "charts": out,
+            "span": audio_span(d, txt, tempo,
+                               max((len(m) for _, _, m in charts), default=0)),
             "meta": {k: fields.get(k, "") for k in META_FIELDS}}
 
 
@@ -304,6 +335,10 @@ def job_build(o):
     outdir = os.path.join(paths.songs_root(), stepgen.safe_name(pack),
                           stepgen.safe_name(title))
     args = rechart_args(o)          # validate before the job starts
+    # Nothing to clear on a first build, and a stored -1 would confuse the
+    # rechart that reads it back.
+    if args.get("starts_at", 0) < 0:
+        del args["starts_at"]
 
     def run(prog):
         import tempfile
@@ -504,9 +539,10 @@ td.num,th.num{text-align:right}
       color:var(--dim)}
 .pill.warn{color:var(--warn);border-color:var(--warn)}
 .pill.bad{color:var(--bad);border-color:var(--bad)}
-button{font:inherit;padding:5px 11px;border-radius:6px;border:1px solid var(--line);
+button,.btn{font:inherit;padding:5px 11px;border-radius:6px;border:1px solid var(--line);
        background:var(--panel);color:var(--fg);cursor:pointer}
-button:hover{border-color:var(--accent)}
+.btn{text-decoration:none;line-height:normal;display:inline-block}
+button:hover,.btn:hover{border-color:var(--accent)}
 button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
 button.tab.on{background:var(--accent);border-color:var(--accent);color:#fff}
 /* Both panels closed: give the whole width to the song being worked on. */
@@ -516,6 +552,7 @@ button:disabled{opacity:.5;cursor:default}
 input,select{font:inherit;padding:5px 8px;border-radius:6px;border:1px solid var(--line);
              background:var(--bg);color:var(--fg);width:100%;min-width:0}
 label{display:block;font-size:11px;color:var(--dim);margin-bottom:3px}
+label .req{color:var(--bad)}
 .grid{display:grid;gap:8px 10px}
 .g2{grid-template-columns:1fr 1fr}
 .g3{grid-template-columns:1fr 1fr 1fr}
@@ -540,6 +577,8 @@ details{margin-top:10px}summary{cursor:pointer;color:var(--dim);font-size:12px}
   <button id="tab_lib" class="tab on">Library</button>
   <button id="tab_new" class="tab">New song</button>
   <button id="reload">refresh</button>
+  <a class="btn" href="https://github.com/Inggo/stepgen" target="_blank"
+     rel="noopener" title="stepgen on GitHub">GitHub</a>
 </header>
 <main>
 <section id="left">
@@ -562,20 +601,28 @@ details{margin-top:10px}summary{cursor:pointer;color:var(--dim);font-size:12px}
 <div id="newpanel" hidden>
   <h2>New song</h2>
   <div class="grid">
-    <div><label>YouTube URL or path to an audio file</label>
+    <div><label>YouTube URL or path to an audio file <span class="req">*</span></label>
          <input id="b_src" placeholder="https://youtu.be/... or /path/song.flac"></div>
     <div class="grid g2">
-      <div><label>title</label><input id="b_title"></div>
-      <div><label>artist</label><input id="b_artist"></div>
+      <div><label>title <span class="req">*</span></label><input id="b_title"></div>
+      <div><label>title translit</label><input id="b_tt"></div>
     </div>
     <div class="grid g2">
-      <div><label>pack</label><input id="b_pack" list="packs"><datalist id="packs"></datalist></div>
-      <div><label>title translit (non-Latin titles)</label><input id="b_tt"></div>
-    </div>
-    <div class="grid g2">
+      <div><label>artist <span class="req">*</span></label><input id="b_artist"></div>
       <div><label>artist translit</label><input id="b_at"></div>
+    </div>
+    <div class="grid g2">
+      <div><label>pack <span class="req">*</span></label>
+           <input id="b_pack" list="packs"><datalist id="packs"></datalist></div>
       <div></div>
     </div>
+    <div class="grid g2">
+      <div><label>starts at</label><input id="b_starts_at" placeholder="0:25"></div>
+      <div><label>cut at</label><input id="b_cut" placeholder="2:22"></div>
+    </div>
+    <div class="hint" style="margin:-2px 0 0">optional: nothing is charted
+      before <b>starts at</b>, and the song ends at <b>cut at</b> with a fade.
+      Both are times in the source audio, and both can be changed later.</div>
     <div class="row">
       <label style="margin:0"><input type="checkbox" id="b_novideo" style="width:auto">
         skip the background video (much faster)</label>
@@ -661,25 +708,37 @@ async function select(pack, title){
   } catch (e) { $('#detail').innerHTML = `<div class="err">${esc(e.message)}</div>`; }
 }
 
+// Two per row, in the order they are rendered: starts at and cut at are
+// listed together because they are the two ends of the same decision.
 const KNOBS = [
   ['bpm_hint','BPM hint','e.g. 170'],
   ['bpms','tempo map','0:00=150, 3:23=119, 3:25=150'],
-  ['shift','shift (beats)','whole = barlines only (regenerates); 0.5 moves notes'],
-  ['cut','cut at','2:22'],
   ['starts_at','starts at','0:25, or "clear"'],
+  ['cut','cut at','2:22'],
+  ['shift','shift (beats)','whole = barlines only (regenerates); 0.5 moves notes'],
   ['max_chain','max chain','longest run of 8ths; 3 is sparse, -1 clears'],
   ['density','density','0.85 = lighter, 0 clears'],
   ['grid_scale','grid scale','2 = quarters instead of 8ths'],
 ];
 
+// 142.4 -> "2:22". Times in this UI are all on the source timeline.
+function mmss(s){
+  if (s === null || s === undefined) return '';
+  const m = Math.floor(s / 60), r = Math.round(s - m * 60);
+  return r === 60 ? `${m + 1}:00` : `${m}:${String(r).padStart(2,'0')}`;
+}
+
 function renderDetail(d){
   const s = d.summary;
+  const sp = d.span || {};
   const marks = Object.entries(s.markers || {})
     .map(([k,v]) => `${k.replace('stepgen-','')}: ${esc(v)}`).join('  ·  ');
   $('#dtitle').textContent = s.name;
   $('#detail').innerHTML = `
     <div class="muted" style="margin-bottom:8px">
       ${esc(s.artist)} · ${s.bpm ?? '?'} BPM${s.tempo_map ? ' (map)' : ''} · offset ${esc(s.offset)}
+      ${sp.chart_end != null ? ` · chart ends ${mmss(sp.chart_end)}` : ''}
+      ${sp.audio_end != null ? ` · audio ends ${mmss(sp.audio_end)}` : ''}
     </div>
     ${marks ? `<div class="muted" style="margin-bottom:10px">${marks}</div>` : ''}
     <div class="scroll"><table>
@@ -718,6 +777,11 @@ function renderDetail(d){
       <div class="hint">Blank leaves the stored value alone — use the clearing
         value shown in each box to remove one. Settings are saved in the song,
         so later rebuilds keep them.</div>
+      ${sp.audio_end != null ? `<div class="hint">To undo a cut, put
+        <b>${mmss(sp.audio_end)}</b> — where the audio ends — in <b>cut at</b>:
+        it is clamped to the file, so anything that long or longer charts all
+        of it. Audio the build itself trimmed away is gone, and only a rebuild
+        from the source brings it back.</div>` : ''}
       <div class="row" style="margin-top:10px">
         <button class="primary" id="rechart">Rechart</button>
         <button id="check">Check timing</button>
@@ -835,7 +899,10 @@ $('#build').onclick = () => start('/api/build', {
   source: $('#b_src').value.trim(), title: $('#b_title').value.trim(),
   artist: $('#b_artist').value.trim(), pack: $('#b_pack').value.trim(),
   titletranslit: $('#b_tt').value.trim(),
-  artisttranslit: $('#b_at').value.trim(), novideo: $('#b_novideo').checked});
+  artisttranslit: $('#b_at').value.trim(),
+  // Same names the rechart knobs use, so rechart_args() parses them.
+  starts_at: $('#b_starts_at').value.trim(), cut: $('#b_cut').value.trim(),
+  novideo: $('#b_novideo').checked});
 
 // -- boot ------------------------------------------------------------------
 async function load(){
