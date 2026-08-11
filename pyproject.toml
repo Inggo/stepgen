@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=61"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,6 +7,8 @@ name = "stepgen"
 version = "0.1.0"
 description = "Generate ITGMania/StepMania song folders from audio"
 requires-python = ">=3.9"
+license = "MIT"
+license-files = ["LICENSE.md"]
 # Everything else is stdlib. These three all ship Windows wheels, so a plain
 # `pip install -e .` is the whole setup on either platform.
 dependencies = ["numpy>=1.21", "scipy>=1.7", "pillow>=9.0"]
