@@ -4,7 +4,7 @@
 The video is trimmed with exactly the same head/length as the audio -- if it
 is not, the background drifts out of sync with the song.
 """
-import os, subprocess
+import os, shutil, subprocess
 from PIL import Image, ImageFilter
 
 BANNER = (418, 164)      # ITG song-wheel banner
@@ -143,3 +143,105 @@ def video(src, outdir, head, dur, height=720, fps=30, crf=28,
     else:
         subprocess.run(cmd, check=True, stdin=subprocess.DEVNULL)
     return name
+
+
+# -- trimming an existing folder -------------------------------------------
+#
+# A --cut on a rechart used to move only the chart's last measure. The game
+# does not stop there: #LASTSECONDHINT can lengthen a song but never shorten
+# one (ReCalculateStepStatsAndLastSecond seeds the last second from it and
+# then takes the max against the note data), so the audio and the video kept
+# playing under a chart that had finished. The media has to be shortened.
+#
+# Everything here works from a master copy taken before the first cut, so a
+# cut is reversible, repeatable, and never stacks one lossy encode on the
+# last. Trimming the tail does not move beat 0: measured against this library
+# it shifts by -1.4ms, the same as a stream copy, which is the noise floor of
+# timing.resolve on a shorter file rather than a real shift. So none of this
+# needs re-timing afterwards.
+
+MASTERS = {"song.ogg": "song.master.ogg", "bg.mp4": "bg.master.mp4"}
+
+
+def duration(path):
+    """Length of a media file in seconds, or None. Reads the container
+    header -- nothing is decoded."""
+    try:
+        out = subprocess.run(
+            [paths.tool("ffprobe"), "-v", "error", "-show_entries",
+             "format=duration", "-of", "csv=p=0", path],
+            capture_output=True, text=True, stdin=subprocess.DEVNULL,
+            timeout=10).stdout.strip()
+        return float(out)
+    except Exception:
+        return None
+
+
+def master(outdir, name):
+    """The untrimmed copy of `name`, made on first use. None if there is no
+    such file in the folder."""
+    src = os.path.join(outdir, name)
+    if not os.path.exists(src):
+        return None
+    keep = os.path.join(outdir, MASTERS[name])
+    if not os.path.exists(keep):
+        shutil.copy2(src, keep)
+    return keep
+
+
+def full_length(outdir):
+    """How long the song can be made, in song.ogg's own timeline: the master
+    if a cut has been taken, the shipped file otherwise."""
+    for name in (MASTERS["song.ogg"], "song.ogg"):
+        d = duration(os.path.join(outdir, name))
+        if d is not None:
+            return d
+    return None
+
+
+def cut(outdir, at, fade=2.0, prog=None):
+    """Shorten song.ogg and bg.mp4 so the song ends at `at` seconds.
+
+    `at` is where the chart stops; the audio runs `fade` seconds further and
+    tapers, which is what a cut sounds like rather than a cliff. An `at` past
+    the end of the master restores both files instead -- that is how a cut is
+    undone, and it is why the master is kept. Restoring a song that was never
+    cut is free: no master is taken until there is something to trim.
+
+    The video is stream-copied. It is re-encoded at build time to something a
+    background can afford, and cutting seconds off the end is no reason to
+    pay for that again or to lose another generation of quality.
+    """
+    full = full_length(outdir)
+    if full is None:
+        return None
+    log = prog.note if prog is not None else (lambda *a: None)
+
+    if at + fade >= full:
+        restored = [n for n, keep in MASTERS.items()
+                    if os.path.exists(os.path.join(outdir, keep))]
+        for name in restored:
+            shutil.copy2(os.path.join(outdir, MASTERS[name]),
+                         os.path.join(outdir, name))
+        if restored:
+            log(f"  media restored to its full {full:.1f}s")
+        return full
+
+    dur = at + fade
+    for name in MASTERS:
+        src = master(outdir, name)
+        if src is None:
+            continue            # a song built with --novideo has no bg.mp4
+        cmd = [paths.tool("ffmpeg"), "-nostdin", "-v", "error", "-y",
+               "-i", src, "-t", f"{dur:.6f}"]
+        cmd += (["-af", f"afade=t=out:st={at:.4f}:d={fade:.4f}",
+                 "-c:a", "libvorbis", "-q:a", "6"] if name == "song.ogg"
+                else ["-an", "-c", "copy"])
+        cmd.append(os.path.join(outdir, name))
+        if prog is not None:
+            import progress as _progress
+            _progress.run(cmd, prog)
+        else:
+            subprocess.run(cmd, check=True, stdin=subprocess.DEVNULL)
+    log(f"  media cut to {dur:.1f}s ({at:.1f}s + {fade:.0f}s fade)")
+    return at

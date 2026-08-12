@@ -52,7 +52,7 @@ repeated:
 |---|---|
 | steps land off the music | see *When a song feels off-beat* |
 | notes over a logo sting or spoken intro | `--starts-at 0:25` |
-| song runs on past where it should end | `--cut 2:22` |
+| song runs on past where it should end | `--cut 2:22` (see *Cutting a song short*) |
 | a section is too sparse or too busy | `--sections` (see *Section labels*) |
 | one song is far busier than the rest | `--max-chain 2` (see *When one song is denser*) |
 | too loud or too quiet against other packs | `--renormalize` |
@@ -113,6 +113,33 @@ audio and keeps any `--cut`:
 ```bash
 python3 stepgen.py --rechart --title "Song" --pack "My Pack" --bpm-hint 170
 ```
+
+### Cutting a song short
+
+`--cut 2:22` ends the song there. The time is on the source timeline, it is
+snapped to a measure so the chart does not stop mid-phrase, and two seconds of
+fade follow so the audio tapers instead of stopping dead.
+
+At a build this trims the audio and the video as they are encoded. On a
+`--rechart` it trims the files already in the folder, which it has to: the
+chart ending early does not end the song, because `#LASTSECONDHINT` can only
+lengthen a song in ITGMania -- `ReCalculateStepStatsAndLastSecond` seeds the
+last second from it and then takes the max against the note data. Left to the
+chart alone, the music and the video keep playing under a chart that has
+finished.
+
+The first rechart cut copies the untrimmed files aside as `song.master.ogg`
+and `bg.master.mp4`, and every later cut works from those. So a cut can be
+moved in either direction and undone -- ask for one at or past the end of the
+audio and the full media comes back -- and repeated cuts never stack one lossy
+encode on the last. The web UI shows where the audio ends for exactly this
+reason. Only the audio the *build* trimmed away is unrecoverable; that needs
+the source again.
+
+Trimming the tail does not move beat 0, so nothing is re-timed afterwards:
+measured across this library it shifts by -1.4ms, the same as a stream copy,
+which is the noise floor of `timing.resolve` on a shorter file rather than a
+real shift.
 
 ### Two failure modes a whole-song number hides
 

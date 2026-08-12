@@ -516,12 +516,23 @@ def rechart(outdir, sections=None, starts_at=None, source=None,
     tempo = Tempo.parse_header(beat0, raw)
     end = tempo.t_of_beat(measures * 4)          # where the chart stops today
     if cut is not None:
-        # Moves the end of the chart, in either direction. Extending matters
-        # as much as trimming: the audio already runs past the chart whenever
-        # the build stopped early, and without this the only way to recover
-        # those bars is a rebuild from a source that may be long gone. Clamped
-        # to the audio in decode() below, so an over-long --cut is harmless.
-        end = cut - head
+        # Moves the end of the chart, in either direction, and moves the
+        # media with it. Extending matters as much as trimming: a cut is
+        # undone by asking for one past the end of the audio, and both
+        # directions work off the master assets.cut keeps, so nothing here
+        # needs the original source.
+        #
+        # Snapped to a measure first, so the chart does not stop mid-phrase
+        # and the fade lands on the barline rather than a beat or two after
+        # it. The epsilon survives the round trip through beat_of_t below,
+        # which would otherwise floor a measure away.
+        end = min(cut - head, assets.full_length(outdir) or cut - head)
+        nmeas = max(1, int(tempo.beat_of_t(end) // 4))
+        end = tempo.t_of_beat(nmeas * 4) + 1e-6
+        prog.begin("timing", "trimming")
+        # assets.cut answers with the cut it made, or with the full length
+        # when the cut landed past the end and it restored the media instead.
+        end = assets.cut(outdir, end, CUT_FADE, prog) or end
 
     if bpm_hint or bpms:
         # Re-derive beat 0 from the shipped audio. Without this a wrong tempo
@@ -693,7 +704,12 @@ def main():
                          "ignores; set it on an existing song with --rechart")
     ap.add_argument("--cut", default=None,
                     help="end the song early, e.g. 2:22 or 142. Snapped to a "
-                         "measure boundary and faded out")
+                         "measure boundary and faded out. Trims the audio and "
+                         "the video, on a --rechart as well as a build, since "
+                         "a chart that stops early does not stop the song. "
+                         "The untrimmed media is kept aside, so a cut can be "
+                         "moved or undone -- pass a --cut past the end of the "
+                         "audio to get all of it back")
     ap.add_argument("--songs-root", default=SONGS_ROOT)
     ap.add_argument("--novideo", "--no-video", dest="novideo",
                     action="store_true",

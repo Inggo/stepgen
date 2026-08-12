@@ -25,7 +25,6 @@ import json
 import math
 import os
 import re
-import subprocess
 import threading
 import traceback
 import webbrowser
@@ -35,6 +34,7 @@ from urllib.parse import urlparse, parse_qs
 import paths
 import progress as _progress
 import review
+import assets
 import diagnose
 import stepgen
 from errors import StepgenError, Cancelled
@@ -124,28 +124,21 @@ def library():
 def audio_span(d, txt, tempo, measures):
     """Where the chart ends and where the audio ends, on the source clock.
 
-    `cut at` is a time in the original source, so removing a cut means asking
-    for an end at or past the end of the audio the folder still holds -- which
-    rechart() clamps. That number is not otherwise anywhere on screen, and
-    without it the only way to find it is guessing. ffprobe reads the
-    container header, so no audio is decoded here either.
+    `cut at` is a time in the original source, so undoing a cut means asking
+    for an end at or past the end of the audio the folder still holds. That
+    number is not otherwise anywhere on screen, and without it the only way to
+    find it is guessing. Lengths come from the container header, so no audio
+    is decoded here either.
     """
     m = re.search(r"^// stepgen-head: ([\d.]+)$", txt, re.M)
     head = float(m.group(1)) if m else 0.0
-    out = {"chart_end": round(tempo.t_of_beat(measures * 4) + head, 2),
-           "audio_end": None}
-    try:
-        p = subprocess.run(
-            [paths.tool("ffprobe"), "-v", "error", "-show_entries",
-             "format=duration", "-of", "csv=p=0", os.path.join(d, "song.ogg")],
-            capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=10)
-        # Rounded up: this number is shown as the value to type into `cut at`,
-        # and a value a fraction short of the end would quietly leave the tail
-        # out instead of clearing the cut.
-        out["audio_end"] = math.ceil(float(p.stdout.strip()) + head)
-    except Exception:
-        pass                    # no ffprobe, no song.ogg: the line is dropped
-    return out
+    # The master when a cut has been taken, so this is how long the song can
+    # be made rather than how long it currently is. Rounded up: the number is
+    # shown as the value to type into `cut at`, and one a fraction short would
+    # quietly leave the tail out instead of restoring it.
+    full = assets.full_length(d)
+    return {"chart_end": round(tempo.t_of_beat(measures * 4) + head, 2),
+            "audio_end": math.ceil(full + head) if full else None}
 
 
 def detail(pack, title):
@@ -541,8 +534,11 @@ td.num,th.num{text-align:right}
 .pill.bad{color:var(--bad);border-color:var(--bad)}
 button,.btn{font:inherit;padding:5px 11px;border-radius:6px;border:1px solid var(--line);
        background:var(--panel);color:var(--fg);cursor:pointer}
-.btn{text-decoration:none;line-height:normal;display:inline-block}
+.btn{text-decoration:none;line-height:0;display:inline-flex;align-items:center;
+     padding:5px 7px;color:var(--dim)}
+.btn svg{width:16px;height:16px;fill:currentColor}
 button:hover,.btn:hover{border-color:var(--accent)}
+.btn:hover{color:var(--fg)}
 button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
 button.tab.on{background:var(--accent);border-color:var(--accent);color:#fff}
 /* Both panels closed: give the whole width to the song being worked on. */
@@ -577,8 +573,21 @@ details{margin-top:10px}summary{cursor:pointer;color:var(--dim);font-size:12px}
   <button id="tab_lib" class="tab on">Library</button>
   <button id="tab_new" class="tab">New song</button>
   <button id="reload">refresh</button>
+  <!-- The GitHub mark, inline: the page is served from loopback with no
+       assets folder, and a remote icon would be the one thing on it that
+       needs the internet. -->
   <a class="btn" href="https://github.com/Inggo/stepgen" target="_blank"
-     rel="noopener" title="stepgen on GitHub">GitHub</a>
+     rel="noopener" title="stepgen on GitHub" aria-label="stepgen on GitHub">
+    <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0
+      8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49
+      -2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01
+      -.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51
+      -1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02
+      .08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53
+      -1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0
+      3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0
+      .21.15.46.55.38A8.013 8.013 0 0 0 16 8c0-4.42-3.58-8-8-8z"/></svg>
+  </a>
 </header>
 <main>
 <section id="left">
@@ -777,11 +786,12 @@ function renderDetail(d){
       <div class="hint">Blank leaves the stored value alone — use the clearing
         value shown in each box to remove one. Settings are saved in the song,
         so later rebuilds keep them.</div>
-      ${sp.audio_end != null ? `<div class="hint">To undo a cut, put
-        <b>${mmss(sp.audio_end)}</b> — where the audio ends — in <b>cut at</b>:
-        it is clamped to the file, so anything that long or longer charts all
-        of it. Audio the build itself trimmed away is gone, and only a rebuild
-        from the source brings it back.</div>` : ''}
+      ${sp.audio_end != null ? `<div class="hint"><b>cut at</b> shortens the
+        audio and the video too, so the song actually ends there. To undo one,
+        put <b>${mmss(sp.audio_end)}</b> — where the audio ends — in the box:
+        the full media is kept aside on the first cut and restored from there.
+        Audio the original build trimmed away is not in that copy, and only a
+        rebuild from the source brings it back.</div>` : ''}
       <div class="row" style="margin-top:10px">
         <button class="primary" id="rechart">Rechart</button>
         <button id="check">Check timing</button>
